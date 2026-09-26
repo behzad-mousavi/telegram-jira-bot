@@ -1,0 +1,6 @@
+.env
+telegram-jira-bot
+/cmd/app/telegram-jira-bot
+cmd/config.local/
+cmd/server/server
+.idea/

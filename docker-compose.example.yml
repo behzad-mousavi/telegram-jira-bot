@@ -1,0 +1,12 @@
+# Example deployment. Copy to docker-compose.yml, put your real configs.yaml
+# in ./configs/ next to it (never commit that directory), then:
+#   docker compose up -d && docker compose logs -f
+#
+# The container reads CONFIG_PATH=./cmd/config by default; mounting the host
+# directory over /app/cmd/config supplies the real values at runtime.
+services:
+  telegram-jira-bot:
+    build: .
+    restart: unless-stopped
+    volumes:
+      - ./configs:/app/cmd/config:ro

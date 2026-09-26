@@ -1,0 +1,22 @@
+# Configuration loaded by configs.Init (CONFIG_PATH points at this dir).
+# This committed copy is a sanitized shape reference — copy it, fill in the
+# real values, and keep the filled-in copy out of git (cmd/config.local/ is
+# gitignored for exactly that).
+telegram:
+  token: ""            # from @BotFather; /setprivacy -> Disable
+  proxy: ""            # optional, Telegram traffic only
+  allowed_chats: []    # empty = every group the bot is in
+  debounce_seconds: 15
+  max_batch: 20
+  context_messages: 10
+
+llm:
+  api_key: ""
+  # Anthropic directly, or any compatible endpoint, e.g. https://api.z.ai/api/anthropic
+  base_url: ""
+  model: claude-opus-4-8
+
+jira:
+  base_url: ""         # e.g. https://jira.example.com (context path included)
+  access_token: ""     # Personal Access Token (Jira 8.14+)
+  project_key: ""
