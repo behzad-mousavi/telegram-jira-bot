@@ -3,9 +3,11 @@
 Two Telegram surfaces into a **self-hosted Jira (Server / Data Center)**:
 
 - **Group chat** — mention the bot with a task description, reply to an
-  existing message with `@bot`, or press its ➕ menu button; an AI review
-  wizard drafts a title, description, kind, assignee, and priority (marking
-  suggestions with ⭐) for confirmation before the issue is filed. Photos
+  existing message with `@bot`, or press its ➕ menu button; an interactive
+  review wizard collects title, description, kind, assignee, and priority
+  before filing the Jira issue. By default (`llm.provider: none`) it is
+  **100% user-driven** with no LLM API key required; if an LLM is configured,
+  it pre-drafts title/description and marks suggested picks with ⭐. Photos
   and documents attached to the message (or quoted reply) are uploaded to Jira.
 - **Private inbox** — `/tasks` lists your unresolved Jira issues (change status,
   add a sub-task, or add a comment); `/newtask` runs the task creation wizard
@@ -17,9 +19,9 @@ Telegram group                          Telegram private chat
   (or reply to a msg with @bot)                  │
         │                                        ▼
         ▼                                  action card
-  AI review wizard                         🔄 change status (In Progress/QA/Done)
+  Review wizard                            🔄 change status (In Progress/QA/Done)
   (title → desc → kind → assignee          ➕ add sub-task (title → desc → confirm)
-   → priority; ⭐ marks AI picks)          💬 add comment
+   → priority; ⭐ marks optional AI picks) 💬 add comment
         │                                  (/newtask starts a new task in DM)
         ▼
   "🆕 Task detected"
@@ -40,7 +42,7 @@ configs/          Config type, YAML + env loading, defaults, validation
 internal/
   chat/           wizard + private-inbox flows, message/callback handlers,
                   pending-task store, atomic JSON state persistence, rendering
-  classifier/     structured-output calls to any Anthropic-compatible API
+  classifier/     structured-output calls to Anthropic-compatible, OpenAI-compatible, or disabled ("none")
     prompts.go    system prompts + JSON schemas — **tune quality here**
   telegram/       hand-written Bot API client (long-poll, send, edit, answer, files)
   jira/           issue/sub-task/comment/attachment create, search, transitions (REST v2)
@@ -60,7 +62,7 @@ Start here, in this order:
 | `internal/chat/persist.go` | Atomic JSON state persistence (`update_offset`, `next_task_id`, tasks) |
 | `internal/chat/render.go` | All keyboards (`⭐` recommendations) and card texts |
 | `configs/init.go` | YAML + env loading, defaults, validation |
-| `internal/classifier/classifier.go` | The LLM calls (Anthropic or z.ai/GLM) + roster/kind/priority normalization |
+| `internal/classifier/classifier.go` | The LLM calls (Anthropic, OpenAI-compatible, or disabled) + roster/kind/priority normalization |
 | `internal/classifier/prompts.go` | System prompts + JSON schemas |
 | `internal/telegram/telegram.go` | Bot API client (context-aware long-polling + file downloads) |
 | `internal/jira/jira.go` | Jira REST v2 client |
@@ -95,9 +97,13 @@ Start here, in this order:
   with the corrected text. Only the review started by that same message is
   replaced; identical re-edits are ignored; an edit that removes the mention
   triggers nothing.
-- **AI as recommender** — the LLM drafts `title`, `description`, `kind`
+- **User-driven by default, AI optional** — with `llm.provider: none`
+  (default), the user enters title and description directly and picks `kind`,
+  `assignee`, and `priority` manually with no ⭐ markers. When an LLM is
+  configured, it drafts `title`, `description`, `kind`
   (`task`/`bug`/`feature`/`chore`), roster `assignee`, and `priority`, marking
-  its picks with `⭐`; every value is user-confirmed before it reaches Jira.
+  its picks with `⭐`; every value is still user-confirmed before it reaches
+  Jira.
 - **5-minute expiry** — an idle wizard is dropped lazily on the next
   interaction; `/cancel` ends one immediately.
 
@@ -146,9 +152,10 @@ Keys:
 | `telegram.token` | — | Bot token from @BotFather |
 | `telegram.proxy` | `""` | HTTP(S) proxy for Telegram traffic only |
 | `telegram.allowed_chats` | `[]` | Whitelist of group ids; empty = all groups |
-| `llm.api_key` | — | API key |
-| `llm.base_url` | `"https://api.anthropic.com"` | Any Anthropic-compatible endpoint, e.g. `https://api.z.ai/api/anthropic` |
-| `llm.model` | `"claude-opus-4-8"` | Any Anthropic-compatible model id |
+| `llm.provider` | `"none"` | `"none"` (default — no AI, 100% user-driven), `"openai"` (OpenAI-compatible Chat Completions), or `"anthropic"` (Anthropic Messages API) |
+| `llm.api_key` | — | API key (not needed when `llm.provider: none` or when `llm.base_url` is localhost) |
+| `llm.base_url` | provider default | `https://api.openai.com/v1` (`openai`) or `https://api.anthropic.com` (`anthropic`) |
+| `llm.model` | provider default | `"gpt-4o-mini"` (`openai`) or `"claude-opus-4-8"` (`anthropic`) |
 | `jira.access_token` | — | Personal Access Token (Jira 8.14+) — the only auth method |
 | `jira.base_url` | — | e.g. `https://jira.example.com` (context path included) |
 | `jira.project_key` | — | Target project |
@@ -159,9 +166,14 @@ Keys:
 `CONFIG_PATH` selects the directory (defaults to `./cmd/config`; the file inside
 must be named `configs.yaml`).
 
-Environment fallbacks (`ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`,
-`ANTHROPIC_MODEL`, `STATE_FILE`) are consulted when the corresponding YAML keys
-are unset (YAML wins when both are set).
+Environment fallbacks (`LLM_PROVIDER`, `OPENAI_API_KEY`, `OPENAI_BASE_URL`,
+`OPENAI_MODEL`, `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`,
+`STATE_FILE`) are consulted when the corresponding YAML keys are unset (YAML
+wins when both are set). If `llm.provider` is unset:
+
+- **Default (`"none"`):** when no `llm.*` keys or `OPENAI_*`/`ANTHROPIC_*` env vars are set, AI is completely disabled and no LLM API key is required.
+- **Auto-detected `"openai"`:** when `OPENAI_*` env vars or generic YAML fields (`llm.api_key` / `llm.base_url` / `llm.model`) are set.
+- **Auto-detected `"anthropic"`:** when `ANTHROPIC_*` env vars, an `sk-ant-` key, or an `anthropic` `base_url` is set (without `OPENAI_*` env vars).
 
 ## Setup
 
@@ -181,16 +193,49 @@ are unset (YAML wins when both are set).
   scheme (and sub-tasks enabled for the project).
 - Context path (e.g. `https://host/jira`) belongs in `jira.base_url`.
 
-### 3. LLM
+### 3. LLM (optional — default: `none`)
 
-Anthropic directly, or any compatible endpoint. For z.ai (GLM):
+By default, AI is turned off so anyone can run the bot with just Telegram + Jira:
 
-```yaml
-llm:
-  api_key: <z.ai key>
-  base_url: https://api.z.ai/api/anthropic
-  model: glm-5.2
-```
+- **No AI (default, 100% user-driven):** omit `llm` or set `provider: none` in
+  `configs.yaml` (see [cmd/config/configs.yaml](cmd/config/configs.yaml)). Users
+  type the title and description and select kind/assignee/priority directly.
+  ```yaml
+  llm:
+    provider: none
+  ```
+- **Enable OpenAI-compatible AI (`provider: openai`)** — works with OpenAI,
+  Google Gemini (free tier), Groq (free tier), OpenRouter (`:free` models), or
+  local Ollama (no API key required on `localhost`):
+  ```yaml
+  # Cloud OpenAI-compatible example (OpenAI / Gemini / Groq / OpenRouter)
+  llm:
+    provider: openai
+    api_key: <your-api-key>
+    base_url: https://generativelanguage.googleapis.com/v1beta/openai # or https://api.openai.com/v1 | https://api.groq.com/openai/v1
+    model: gemini-2.5-flash                                          # or gpt-4o-mini | llama-3.3-70b-versatile
+
+  # Free local Ollama example (no API key needed on localhost)
+  # llm:
+  #   provider: openai
+  #   base_url: http://localhost:11434/v1
+  #   model: llama3.1:8b
+  ```
+- **Enable Anthropic-compatible AI (`provider: anthropic`)** — works with
+  Anthropic Claude or z.ai/GLM:
+  ```yaml
+  llm:
+    provider: anthropic
+    api_key: <your-api-key>
+    base_url: https://api.anthropic.com # or https://api.z.ai/api/anthropic
+    model: claude-opus-4-8            # or glm-5.2
+  ```
+- **Or configure via environment variables** (instead of YAML keys):
+  ```sh
+  LLM_PROVIDER=openai OPENAI_API_KEY=... OPENAI_BASE_URL=... OPENAI_MODEL=...
+  # or:
+  LLM_PROVIDER=anthropic ANTHROPIC_API_KEY=... ANTHROPIC_BASE_URL=... ANTHROPIC_MODEL=...
+  ```
 
 ### 4. Proxy (only if Telegram is blocked locally)
 

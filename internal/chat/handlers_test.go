@@ -93,6 +93,7 @@ func newTestBotWithConfig(t *testing.T, customizeCfg func(*configs.Config), jira
 
 	var cfg configs.Config
 	cfg.Telegram.Token = ""
+	cfg.LLM.Provider = "anthropic"
 	cfg.LLM.APIKey = "k"
 	cfg.LLM.BaseURL = llmSrv.URL
 	cfg.LLM.Model = "m"
@@ -566,5 +567,101 @@ func TestPersistenceRoundTripAndLegacyMigration(t *testing.T) {
 	legacyTask := bot3.tasks.Get(4)
 	if legacyTask == nil || len(legacyTask.Attachments) != 1 || legacyTask.Attachments[0].FileID != "old_photo" || legacyTask.Attachments[0].FileName != "photo.jpg" {
 		t.Fatalf("expected legacy photo_file_id to migrate to Attachments, got %+v", legacyTask)
+	}
+}
+
+func TestWizardWithoutAIProviderNone(t *testing.T) {
+	llmCalled := false
+	bot, calls, mu := newTestBotWithConfig(t,
+		func(cfg *configs.Config) {
+			cfg.LLM.Provider = "none"
+		},
+		nil,
+		func(w http.ResponseWriter, r *http.Request) {
+			llmCalled = true
+			w.WriteHeader(http.StatusInternalServerError)
+		},
+	)
+
+	user := telegram.User{ID: 42, FirstName: "Alice"}
+	chat := telegram.Chat{ID: -100, Type: "supergroup", Title: "Devs"}
+
+	bot.HandleMessage(&telegram.Message{
+		MessageID: 1,
+		From:      &user,
+		Chat:      chat,
+		Text:      "@testbot deploy script broken",
+		Entities:  []telegram.Entity{{Type: "mention", Offset: 0, Length: 8}},
+	})
+	if llmCalled {
+		t.Fatalf("expected no LLM HTTP call when llm.provider=none")
+	}
+
+	// Confirming Yes skips title recommendation and asks user to type title directly.
+	bot.HandleCallback(&telegram.CallbackQuery{
+		ID:      "q1",
+		From:    user,
+		Data:    "wiz:yes",
+		Message: &telegram.Message{MessageID: 2, Chat: chat},
+	})
+	// Type title -> asks user to type description directly.
+	bot.HandleMessage(&telegram.Message{
+		MessageID: 3,
+		From:      &user,
+		Chat:      chat,
+		Text:      "Fix deploy script",
+	})
+	// Type description -> shows kindKeyboard without any ⭐ stars.
+	bot.HandleMessage(&telegram.Message{
+		MessageID: 4,
+		From:      &user,
+		Chat:      chat,
+		Text:      "Script exits 1 on missing env var",
+	})
+
+	mu.Lock()
+	var askedTitle, askedDesc, sawKindNoStar bool
+	for _, c := range *calls {
+		if c.Method == "sendMessage" && strings.Contains(c.Text, "Type the task title") {
+			askedTitle = true
+		}
+		if c.Method == "sendMessage" && strings.Contains(c.Text, descEditMsg) {
+			askedDesc = true
+		}
+		if c.Method == "sendMessage" && c.Text == kindMsg && c.ReplyMarkup != nil {
+			sawKindNoStar = true
+			for _, row := range c.ReplyMarkup.InlineKeyboard {
+				for _, btn := range row {
+					if strings.HasPrefix(btn.Text, "⭐ ") {
+						sawKindNoStar = false
+					}
+				}
+			}
+		}
+	}
+	*calls = nil
+	mu.Unlock()
+	if !askedTitle || !askedDesc || !sawKindNoStar {
+		t.Errorf("unexpected manual flow flags: askedTitle=%v askedDesc=%v sawKindNoStar=%v", askedTitle, askedDesc, sawKindNoStar)
+	}
+
+	// Starting from the menu in no-AI mode uses manualTaskPrompt (no false AI drafting promise).
+	bot.convs.remove(convKey{chat.ID, user.ID})
+	bot.HandleCallback(&telegram.CallbackQuery{
+		ID:      "q2",
+		From:    user,
+		Data:    "wiz:new_task",
+		Message: &telegram.Message{MessageID: 5, Chat: chat},
+	})
+	mu.Lock()
+	var sawManualPrompt bool
+	for _, c := range *calls {
+		if c.Method == "sendMessage" && strings.Contains(c.Text, manualTaskPrompt) {
+			sawManualPrompt = true
+		}
+	}
+	mu.Unlock()
+	if !sawManualPrompt {
+		t.Errorf("expected menu prompt in no-AI mode to contain manualTaskPrompt")
 	}
 }

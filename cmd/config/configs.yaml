@@ -12,11 +12,38 @@ telegram:
   max_batch: 20
   context_messages: 10
 
+# AI is optional and disabled by default ("none" = completely user-driven wizard:
+# users enter title/description and pick kind, assignee, and priority directly
+# with no LLM API key required).
+#
+# To enable AI drafting & ⭐ suggestions, set llm.provider to "openai" or
+# "anthropic" below (or leave provider unset while filling api_key/base_url/model,
+# or use env vars LLM_PROVIDER + OPENAI_* / ANTHROPIC_*).
 llm:
-  api_key: ""
-  # Anthropic directly, or any compatible endpoint, e.g. https://api.z.ai/api/anthropic
-  base_url: ""
-  model: claude-opus-4-8
+  provider: none       # "none" (default, no AI) | "openai" (OpenAI-compatible) | "anthropic" (Anthropic-compatible)
+  api_key: ""          # not required for provider=none or localhost (e.g. Ollama)
+  base_url: ""         # defaults: https://api.openai.com/v1 (openai) | https://api.anthropic.com (anthropic)
+  model: ""            # defaults: gpt-4o-mini (openai) | claude-opus-4-8 (anthropic)
+
+  # --- Option A: OpenAI-compatible cloud (OpenAI, Google Gemini, Groq, OpenRouter) ---
+  # provider: openai
+  # api_key: "<your-api-key>"
+  # base_url: "https://api.openai.com/v1"                                # OpenAI (or omit — default for openai)
+  # base_url: "https://generativelanguage.googleapis.com/v1beta/openai"  # Google Gemini (free tier)
+  # base_url: "https://api.groq.com/openai/v1"                           # Groq (free tier)
+  # base_url: "https://openrouter.ai/api/v1"                             # OpenRouter (:free models)
+  # model: "gpt-4o-mini"                                                 # or "gemini-2.5-flash" / "llama-3.3-70b-versatile"
+
+  # --- Option B: Local LLM via Ollama (100% free, no API key needed) ---
+  # provider: openai
+  # base_url: "http://localhost:11434/v1"
+  # model: "llama3.1:8b"
+
+  # --- Option C: Anthropic-compatible (Claude or z.ai/GLM) ---
+  # provider: anthropic
+  # api_key: "<your-api-key>"
+  # base_url: "https://api.anthropic.com"                                # or "https://api.z.ai/api/anthropic"
+  # model: "claude-opus-4-8"                                             # or "glm-5.2"
 
 jira:
   base_url: ""         # e.g. https://jira.example.com (context path included)

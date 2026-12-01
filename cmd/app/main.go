@@ -42,8 +42,12 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("starting (chats=%s, project=%s, model=%s, proxy=%s, state=%s)",
-		chatIDsLabel(configs.AllowedChats()), cfg.Jira.ProjectKey, cfg.LLM.Model,
+	llmLabel := "none"
+	if cfg.LLM.Provider != "" && cfg.LLM.Provider != "none" {
+		llmLabel = cfg.LLM.Provider + "/" + cfg.LLM.Model
+	}
+	log.Printf("starting (chats=%s, project=%s, llm=%s, proxy=%s, state=%s)",
+		chatIDsLabel(configs.AllowedChats()), cfg.Jira.ProjectKey, llmLabel,
 		format.OrDefault(cfg.Telegram.Proxy, "none"), format.OrDefault(cfg.StateFile, "off"))
 
 	// Main goroutine: long-poll Telegram and dispatch updates one at a time.

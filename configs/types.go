@@ -14,9 +14,10 @@ type Config struct {
 		ContextMsgs  int     `yaml:"context_messages"`
 	}
 	LLM struct {
-		APIKey  string `yaml:"api_key"`
-		BaseURL string `yaml:"base_url"`
-		Model   string `yaml:"model"`
+		Provider string `yaml:"provider"` // "none" (default) | "openai" | "anthropic"
+		APIKey   string `yaml:"api_key"`
+		BaseURL  string `yaml:"base_url"`
+		Model    string `yaml:"model"`
 	}
 	Jira struct {
 		BaseURL     string     `yaml:"base_url"`

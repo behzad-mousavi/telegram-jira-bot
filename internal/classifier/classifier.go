@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -24,8 +25,8 @@ type Task struct {
 	Confidence  float64 `json:"confidence"`
 }
 
-// Classifier talks to any Anthropic-compatible Messages API — Anthropic
-// itself, or z.ai's GLM endpoint via ANTHROPIC_BASE_URL.
+// Classifier talks to any Anthropic-compatible Messages API, any
+// OpenAI-compatible Chat Completions API, or stays disabled ("none").
 type Classifier struct {
 	client *http.Client
 	cfg    configs.Config
@@ -36,6 +37,11 @@ func NewClassifier(cfg configs.Config) *Classifier {
 		client: &http.Client{Timeout: 60 * time.Second},
 		cfg:    cfg,
 	}
+}
+
+// Enabled reports whether AI drafting/classification is configured.
+func (c *Classifier) Enabled() bool {
+	return c != nil && c.cfg.LLM.Provider != "" && c.cfg.LLM.Provider != "none"
 }
 
 // Extracted is the AI draft for the mention-triggered review flow: a
@@ -51,6 +57,9 @@ type Extracted struct {
 // ExtractTask drafts a task from one free-form message. Errors are the
 // caller's to tolerate — the review flow falls back to manual input.
 func (c *Classifier) ExtractTask(text string, roster []configs.Assignee) (Extracted, error) {
+	if !c.Enabled() {
+		return Extracted{}, nil
+	}
 	var userMsg strings.Builder
 	userMsg.WriteString(text)
 	if len(roster) > 0 {
@@ -64,29 +73,7 @@ func (c *Classifier) ExtractTask(text string, roster []configs.Assignee) (Extrac
 		}
 	}
 
-	payload := map[string]any{
-		"model":      c.cfg.LLM.Model,
-		"max_tokens": 1024,
-		"system": []any{
-			map[string]any{
-				"type":          "text",
-				"text":          extractSystemPrompt,
-				"cache_control": map[string]string{"type": "ephemeral"},
-			},
-		},
-		"output_config": map[string]any{
-			"format": map[string]any{"type": "json_schema", "schema": json.RawMessage(extractSchemaJSON)},
-		},
-		"messages": []any{
-			map[string]any{"role": "user", "content": userMsg.String()},
-		},
-	}
-
-	raw, err := c.post(payload)
-	if err != nil {
-		return Extracted{}, err
-	}
-	text0, err := firstTextBlock(raw)
+	text0, err := c.complete(extractSystemPrompt, extractSchemaJSON, userMsg.String(), 1024)
 	if err != nil {
 		return Extracted{}, err
 	}
@@ -137,36 +124,139 @@ func matchAssignee(raw string, roster []configs.Assignee) string {
 	return ""
 }
 
-// post sends one Messages API request and returns the raw response body.
-// Shared by Classify and ExtractTask.
-func (c *Classifier) post(payload map[string]any) ([]byte, error) {
+func (c *Classifier) complete(systemPrompt, schemaJSON, userMsg string, maxTokens int) (string, error) {
+	if c.cfg.LLM.Provider == "anthropic" {
+		return c.completeAnthropic(systemPrompt, schemaJSON, userMsg, maxTokens)
+	}
+	return c.completeOpenAI(systemPrompt, schemaJSON, userMsg, maxTokens)
+}
+
+func (c *Classifier) completeAnthropic(systemPrompt, schemaJSON, userMsg string, maxTokens int) (string, error) {
+	payload := map[string]any{
+		"model":      c.cfg.LLM.Model,
+		"max_tokens": maxTokens,
+		"system": []any{
+			map[string]any{
+				"type":          "text",
+				"text":          systemPrompt,
+				"cache_control": map[string]string{"type": "ephemeral"},
+			},
+		},
+		"output_config": map[string]any{
+			"format": map[string]any{"type": "json_schema", "schema": json.RawMessage(schemaJSON)},
+		},
+		"messages": []any{
+			map[string]any{"role": "user", "content": userMsg},
+		},
+	}
+	raw, status, err := c.doJSON(c.cfg.LLM.BaseURL+"/v1/messages", payload, map[string]string{
+		"x-api-key":         c.cfg.LLM.APIKey,
+		"anthropic-version": "2023-06-01",
+	})
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusOK {
+		return "", fmt.Errorf("LLM HTTP %d: %s", status, format.TruncRunes(string(raw), 300))
+	}
+	return firstTextBlock(raw)
+}
+
+func (c *Classifier) completeOpenAI(systemPrompt, schemaJSON, userMsg string, maxTokens int) (string, error) {
+	sys := systemPrompt + "\n\nRespond ONLY with a valid JSON object matching this JSON schema:\n" + schemaJSON
+	endpoint := openAIChatURL(c.cfg.LLM.BaseURL)
+	headers := map[string]string{}
+	if c.cfg.LLM.APIKey != "" {
+		headers["Authorization"] = "Bearer " + c.cfg.LLM.APIKey
+	}
+
+	buildPayload := func(useCompletionTokens, withResponseFormat bool) map[string]any {
+		p := map[string]any{
+			"model": c.cfg.LLM.Model,
+			"messages": []any{
+				map[string]any{"role": "system", "content": sys},
+				map[string]any{"role": "user", "content": userMsg},
+			},
+		}
+		if useCompletionTokens {
+			p["max_completion_tokens"] = maxTokens
+		} else {
+			p["max_tokens"] = maxTokens
+		}
+		if withResponseFormat {
+			p["response_format"] = map[string]string{"type": "json_object"}
+		}
+		return p
+	}
+
+	useCompletionTokens, withResponseFormat := false, true
+	var raw []byte
+	var status int
+	for attempt := 0; attempt < 3; attempt++ {
+		var err error
+		raw, status, err = c.doJSON(endpoint, buildPayload(useCompletionTokens, withResponseFormat), headers)
+		if err != nil {
+			return "", err
+		}
+		if status != http.StatusBadRequest {
+			break
+		}
+		lower := strings.ToLower(string(raw))
+		retried := false
+		if withResponseFormat && strings.Contains(lower, "response_format") {
+			withResponseFormat = false
+			retried = true
+		}
+		if !useCompletionTokens && strings.Contains(lower, "max_tokens") {
+			useCompletionTokens = true
+			retried = true
+		}
+		if !retried {
+			break
+		}
+	}
+	if status != http.StatusOK {
+		return "", fmt.Errorf("LLM HTTP %d: %s", status, format.TruncRunes(string(raw), 300))
+	}
+	return firstChoiceContent(raw)
+}
+
+func openAIChatURL(baseURL string) string {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if strings.HasSuffix(base, "/chat/completions") {
+		return base
+	}
+	if u, err := url.Parse(base); err == nil && (u.Path == "" || u.Path == "/") {
+		return base + "/v1/chat/completions"
+	}
+	return base + "/chat/completions"
+}
+
+func (c *Classifier) doJSON(endpoint string, payload map[string]any, headers map[string]string) ([]byte, int, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	req, err := http.NewRequest("POST", c.cfg.LLM.BaseURL+"/v1/messages", bytes.NewReader(body))
+	req, err := http.NewRequest("POST", endpoint, bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("x-api-key", c.cfg.LLM.APIKey)
-	req.Header.Set("anthropic-version", "2023-06-01")
-
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer resp.Body.Close()
 
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("LLM HTTP %d: %s", resp.StatusCode, format.TruncRunes(string(raw), 300))
-	}
-	return raw, nil
+	return raw, resp.StatusCode, nil
 }
 
-// firstTextBlock pulls the first non-empty text block out of a Messages API
-// response body.
+// firstTextBlock pulls the first non-empty text block out of an Anthropic
+// Messages API response body.
 func firstTextBlock(raw []byte) (string, error) {
 	var parsed struct {
 		Content []struct {
@@ -186,33 +276,39 @@ func firstTextBlock(raw []byte) (string, error) {
 	return "", fmt.Errorf("empty LLM response (stop_reason=%s)", parsed.StopReason)
 }
 
-// Classify sends one batch of messages (plus rolling context) and returns
-// the actionable tasks found in it. The response format is enforced by the
-// output schema, so the answer always parses.
-func (c *Classifier) Classify(chatTitle string, contextMsgs, newMsgs []telegram.Msg) ([]Task, error) {
-	payload := map[string]any{
-		"model":      c.cfg.LLM.Model,
-		"max_tokens": 4096,
-		"system": []any{
-			map[string]any{
-				"type":          "text",
-				"text":          systemPrompt,
-				"cache_control": map[string]string{"type": "ephemeral"}, // system prompt is identical every call
-			},
-		},
-		"output_config": map[string]any{
-			"format": map[string]any{"type": "json_schema", "schema": json.RawMessage(tasksSchemaJSON)},
-		},
-		"messages": []any{
-			map[string]any{"role": "user", "content": renderReviewPrompt(chatTitle, contextMsgs, newMsgs)},
-		},
+// firstChoiceContent pulls the assistant message text out of an OpenAI
+// Chat Completions API response body.
+func firstChoiceContent(raw []byte) (string, error) {
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
+		} `json:"choices"`
 	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return "", err
+	}
+	for _, ch := range parsed.Choices {
+		if ch.Message.Content != "" {
+			return ch.Message.Content, nil
+		}
+	}
+	reason := ""
+	if len(parsed.Choices) > 0 {
+		reason = parsed.Choices[0].FinishReason
+	}
+	return "", fmt.Errorf("empty OpenAI LLM response (finish_reason=%s)", reason)
+}
 
-	raw, err := c.post(payload)
-	if err != nil {
-		return nil, err
+// Classify sends one batch of messages (plus rolling context) and returns
+// the actionable tasks found in it.
+func (c *Classifier) Classify(chatTitle string, contextMsgs, newMsgs []telegram.Msg) ([]Task, error) {
+	if !c.Enabled() {
+		return nil, nil
 	}
-	text, err := firstTextBlock(raw)
+	text, err := c.complete(systemPrompt, tasksSchemaJSON, renderReviewPrompt(chatTitle, contextMsgs, newMsgs), 4096)
 	if err != nil {
 		return nil, err
 	}

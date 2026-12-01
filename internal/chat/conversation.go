@@ -21,6 +21,7 @@ import (
 const (
 	menuText          = "🤖 What should I do?"
 	taskTextPrompt    = "📝 Describe the task in one sentence — I'll draft a title and description from it:"
+	manualTaskPrompt  = "📝 Describe the task (attach photos/files if needed) — next you'll enter the title, description, and details:"
 	cancelledMsg      = "Cancelled ❌"
 	expiredMsg        = "Expired ⌛"
 	cancelHint        = "\n(send /cancel to abort)"
@@ -232,10 +233,11 @@ func (b *Bot) startReview(chatID, threadID, userID int64, chatTitle, author, tas
 	w.title = rec.Title
 	w.desc = rec.Description
 	w.recKind = rec.Kind
-	if w.recKind == "" {
-		w.recKind = "task"
+	if rec.Kind != "" {
+		w.kind = rec.Kind
+	} else {
+		w.kind = "task"
 	}
-	w.kind = w.recKind
 	w.recAssignee = rec.Assignee
 	w.recPriority = rec.Priority
 	b.convs.save(w)
@@ -268,6 +270,13 @@ func (b *Bot) beginReviewFromMenu(chatID, threadID, userID int64, chatTitle, aut
 	b.beginReviewFromMenuWithAttachments(chatID, threadID, userID, chatTitle, author, nil)
 }
 
+func (b *Bot) initialTaskPrompt() string {
+	if b.clf.Enabled() {
+		return taskTextPrompt
+	}
+	return manualTaskPrompt
+}
+
 func (b *Bot) beginReviewFromMenuWithAttachments(chatID, threadID, userID int64, chatTitle, author string, attachments []Attachment) {
 	k := convKey{chatID, userID}
 	if !b.convs.start(k, chatTitle, author) {
@@ -278,7 +287,7 @@ func (b *Bot) beginReviewFromMenuWithAttachments(chatID, threadID, userID int64,
 	w.threadID = threadID
 	w.attachments = append([]Attachment(nil), attachments...)
 	b.convs.save(w)
-	b.sendTo(w, taskTextPrompt+cancelHint, nil)
+	b.sendTo(w, b.initialTaskPrompt()+cancelHint, nil)
 }
 
 // beginPrivatePrompt asks for a sub-task title or comment body for
@@ -330,7 +339,7 @@ func (b *Bot) beginPrivateTask(chatID, userID int64) {
 		_ = b.tg.SendMessage(chatID, 0, busyMsg, nil)
 		return
 	}
-	_ = b.tg.SendMessageForceReply(chatID, 0, taskTextPrompt+cancelHint,
+	_ = b.tg.SendMessageForceReply(chatID, 0, b.initialTaskPrompt()+cancelHint,
 		telegram.ForceReply{ForceReply: true, InputFieldPlaceholder: "Describe the task"})
 }
 
