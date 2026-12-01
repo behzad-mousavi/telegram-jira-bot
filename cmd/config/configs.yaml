@@ -2,6 +2,8 @@
 # This committed copy is a sanitized shape reference — copy it, fill in the
 # real values, and keep the filled-in copy out of git (cmd/config.local/ is
 # gitignored for exactly that).
+state_file: state.json # JSON state file for restart persistence ("off" disables)
+
 telegram:
   token: ""            # from @BotFather; /setprivacy -> Disable
   proxy: ""            # optional, Telegram traffic only
@@ -20,3 +22,6 @@ jira:
   base_url: ""         # e.g. https://jira.example.com (context path included)
   access_token: ""     # Personal Access Token (Jira 8.14+)
   project_key: ""
+  issue_type: Task     # fallback Jira issue type
+  map_priority: false  # true to also populate Jira's priority field
+  assignees: []        # optional roster: [{name: "jdoe", label: "Jane", telegram_id: 123456}]

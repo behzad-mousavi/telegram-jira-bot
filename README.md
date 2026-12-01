@@ -2,24 +2,27 @@
 
 Two Telegram surfaces into a **self-hosted Jira (Server / Data Center)**:
 
-- **Group chat** — mention the bot with a task description (or press its ➕
-  menu button) and an AI review wizard drafts a title/description/assignee/
-  priority for one-tap confirmation before the issue is filed.
-- **Private inbox** — `/tasks` lists your unresolved Jira issues; selecting
-  one opens an action card to change status, add a sub-task, or comment.
+- **Group chat** — mention the bot with a task description, reply to an
+  existing message with `@bot`, or press its ➕ menu button; an AI review
+  wizard drafts a title, description, kind, assignee, and priority (marking
+  suggestions with ⭐) for confirmation before the issue is filed. Photos
+  and documents attached to the message (or quoted reply) are uploaded to Jira.
+- **Private inbox** — `/tasks` lists your unresolved Jira issues (change status,
+  add a sub-task, or add a comment); `/newtask` runs the task creation wizard
+  directly in DM.
 
 ```
-Telegram group                      Telegram private chat
-  "@bot fix the login bug"             /tasks → select a task
-        │                                     │
-        ▼                                     ▼
-  AI review wizard                     action card
-  (title → desc → assignee              🔄 change status (In Progress/QA/Done)
-   → priority, AI drafts,               ➕ add sub-task (title → desc → confirm)
-   user confirms each)                  💬 add comment
-        │                                     │
-        ▼                                     ▼
-  "🆕 Task detected"                    Jira issue updated
+Telegram group                          Telegram private chat
+  "@bot fix the login bug"                 /tasks → select a task
+  (or reply to a msg with @bot)                  │
+        │                                        ▼
+        ▼                                  action card
+  AI review wizard                         🔄 change status (In Progress/QA/Done)
+  (title → desc → kind → assignee          ➕ add sub-task (title → desc → confirm)
+   → priority; ⭐ marks AI picks)          💬 add comment
+        │                                  (/newtask starts a new task in DM)
+        ▼
+  "🆕 Task detected"
   [✅ Create] [❌ Discard]
 ```
 
@@ -30,17 +33,17 @@ every line of the integration is visible and builds work offline.
 ## Layout
 
 ```
-cmd/app/       entrypoint: poll loop + flusher goroutine
-cmd/config/         sanitized YAML shape reference (CONFIG_PATH=./cmd/config)
-cmd/config.local/   your local config, gitignored (CONFIG_PATH=./cmd/config.local)
-configs/          Config type, YAML + env loading, validation
+cmd/app/          entrypoint: long-poll loop + graceful shutdown (SIGINT/SIGTERM)
+cmd/config/       sanitized YAML shape reference (CONFIG_PATH=./cmd/config)
+cmd/config.local/ your local config, gitignored (CONFIG_PATH=./cmd/config.local)
+configs/          Config type, YAML + env loading, defaults, validation
 internal/
   chat/           wizard + private-inbox flows, message/callback handlers,
-                  pending-task store, message rendering
-  classifier/     one structured-output call to any Anthropic-compatible API
-  prompts.go      system prompt + JSON schema — **tune detection quality here**
-  telegram/       hand-written Bot API client (long-poll, send, edit, answer)
-  jira/           issue/sub-task/comment create, search, transitions (REST v2)
+                  pending-task store, atomic JSON state persistence, rendering
+  classifier/     structured-output calls to any Anthropic-compatible API
+    prompts.go    system prompts + JSON schemas — **tune quality here**
+  telegram/       hand-written Bot API client (long-poll, send, edit, answer, files)
+  jira/           issue/sub-task/comment/attachment create, search, transitions (REST v2)
   format/         pure string helpers (rune-safe truncation, orDefault)
 vendor/           gopkg.in/yaml.v3
 ```
@@ -51,42 +54,50 @@ Start here, in this order:
 
 | File | What's inside |
 |---|---|
-| `cmd/app/main.go` | The whole flow: two goroutines (poll + flush) |
-| `internal/chat/handlers.go` | Message/edited-message/callback routing, private inbox |
+| `cmd/app/main.go` | Poll loop, offset tracking, graceful shutdown (`SIGINT`/`SIGTERM`), state save |
+| `internal/chat/handlers.go` | Message/edited-message/callback routing, reply context, attachments, private inbox |
 | `internal/chat/conversation.go` | The review wizard + private prompt state machine |
-| `internal/chat/render.go` | All keyboards and card texts |
+| `internal/chat/persist.go` | Atomic JSON state persistence (`update_offset`, `next_task_id`, tasks) |
+| `internal/chat/render.go` | All keyboards (`⭐` recommendations) and card texts |
 | `configs/init.go` | YAML + env loading, defaults, validation |
-| `internal/classifier/classifier.go` | The LLM call (Anthropic or z.ai/GLM) |
-| `internal/classifier/prompts.go` | System prompt + JSON schema |
-| `internal/telegram/telegram.go` | Bot API client |
+| `internal/classifier/classifier.go` | The LLM calls (Anthropic or z.ai/GLM) + roster/kind/priority normalization |
+| `internal/classifier/prompts.go` | System prompts + JSON schemas |
+| `internal/telegram/telegram.go` | Bot API client (context-aware long-polling + file downloads) |
 | `internal/jira/jira.go` | Jira REST v2 client |
 
-### The concurrency model (all of it)
+### The concurrency & state model
 
-- **Poll goroutine** (`main`): long-polls `getUpdates`, handles messages,
-  edited messages, and button presses.
-- **Flusher goroutine**: ticks once a second and flushes any chat whose
-  debounce window elapsed (legacy classification path).
-- Everything shared lives in `chatState`, `taskStore`, and
-  `conversationStore` (all mutex-guarded, in-memory only — no persisted
-  state).
-
-Updates are processed one at a time in the poll goroutine — so two people
-clicking ✅ simultaneously can't create a duplicate issue; the second click
-just sees the task already handled.
+- **Single poll goroutine** (`main`): long-polls `getUpdates` with a
+  signal-cancelled context (`SIGINT`/`SIGTERM`), and handles messages, edited
+  messages, and button presses one at a time.
+- Because updates are processed sequentially, double-clicks on ✅ Create can't
+  create duplicate issues — the second click sees the task already handled.
+- Shared stores (`chatState`, `taskStore`, `conversationStore`) are mutex-guarded.
+  `taskStore` and the Telegram `update_offset` are atomically persisted to
+  `state_file` (default `state.json`); in-flight wizards and private prompts are
+  in-memory only.
 
 ## Behavior details
 
 ### Group review wizard
 
 - **Mention triggers** — a bare `@bot` mention opens the operation menu;
-  a mention leading text starts the review wizard with the remaining text.
+  a mention leading (or trailing) text starts the review wizard with the
+  remaining text.
+- **Reply-to-message triggers** — replying to a message with bare `@bot` (or
+  `@bot <instructions>`) pulls the quoted message's text, author, and
+  attachments into the wizard directly (empty service messages such as forum
+  topic headers are ignored).
+- **Photo & document attachments** — photos and files (up to 20 MB per file,
+  preserving original filenames) from the trigger message and quoted parent are
+  attached to the Jira issue once created.
 - **Edited messages count** — editing a mention message restarts the review
   with the corrected text. Only the review started by that same message is
   replaced; identical re-edits are ignored; an edit that removes the mention
   triggers nothing.
-- **AI as recommender** — the LLM drafts title/description from the task
-  text; every value is user-confirmed (or retyped) before it reaches Jira.
+- **AI as recommender** — the LLM drafts `title`, `description`, `kind`
+  (`task`/`bug`/`feature`/`chore`), roster `assignee`, and `priority`, marking
+  its picks with `⭐`; every value is user-confirmed before it reaches Jira.
 - **5-minute expiry** — an idle wizard is dropped lazily on the next
   interaction; `/cancel` ends one immediately.
 
@@ -95,6 +106,8 @@ just sees the task already handled.
 - **`/tasks`** — lists the user's unresolved issues in the project (paged).
   Requires a `telegram_id` in the roster; `/start` shows the user their
   numeric id so an admin can register them.
+- **`/newtask`** — runs the same task creation review wizard directly in DM
+  (also accessible from the ➕ button in `/start` and `/tasks`).
 - **Action card** — selecting a task shows one row per action:
   change status, add sub-task, add comment, plus back-to-list.
 - **Status changes** — offered transitions are matched case-insensitively
@@ -123,29 +136,32 @@ and edited messages that no longer mention the bot.
 ## Configuration
 
 Everything — secrets included — lives in a single YAML file, `configs.yaml`,
-selected by `CONFIG_PATH` (the only environment variable). In production a
-host directory holding the real values is mounted read-only over
-`cmd/config` (see docker-compose.example.yml). Keys:
+selected by `CONFIG_PATH`. In production a host directory holding the real
+values is mounted read-only over `cmd/config` (see `docker-compose.example.yml`).
+Keys:
 
 | Key | Default | Meaning |
 |---|---|---|
+| `state_file` | `"state.json"` | Atomic JSON state file (`"off"`, `"none"`, or `"-"` disables persistence) |
 | `telegram.token` | — | Bot token from @BotFather |
 | `telegram.proxy` | `""` | HTTP(S) proxy for Telegram traffic only |
 | `telegram.allowed_chats` | `[]` | Whitelist of group ids; empty = all groups |
 | `llm.api_key` | — | API key |
-| `llm.base_url` | `""` | Any Anthropic-compatible endpoint, e.g. `https://api.z.ai/api/anthropic` |
-| `llm.model` | `claude-opus-4-8` | Any Anthropic-compatible model id |
+| `llm.base_url` | `"https://api.anthropic.com"` | Any Anthropic-compatible endpoint, e.g. `https://api.z.ai/api/anthropic` |
+| `llm.model` | `"claude-opus-4-8"` | Any Anthropic-compatible model id |
 | `jira.access_token` | — | Personal Access Token (Jira 8.14+) — the only auth method |
 | `jira.base_url` | — | e.g. `https://jira.example.com` (context path included) |
 | `jira.project_key` | — | Target project |
-| `jira.assignees[]` | `[]` | Roster: `name` (Jira username), `label`, `telegram_id` — drives assignee buttons, DM notifications, and private-inbox identity |
+| `jira.issue_type` | `"Task"` | Fallback Jira issue type when a `kind` match isn't found |
+| `jira.map_priority` | `false` | Set `true` to also send `fields.priority.name` to Jira |
+| `jira.assignees[]` | `[]` | Roster: `name` (Jira username), `label`, `telegram_id` — drives assignee buttons, AI suggestions, DM notifications, and private-inbox identity |
 
 `CONFIG_PATH` selects the directory (defaults to `./cmd/config`; the file inside
 must be named `configs.yaml`).
 
-The `llm.*` keys can instead be injected via environment — `ANTHROPIC_API_KEY`,
-`ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL` are consulted as fallbacks when the
-YAML keys are unset (the YAML wins when both are set).
+Environment fallbacks (`ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`,
+`ANTHROPIC_MODEL`, `STATE_FILE`) are consulted when the corresponding YAML keys
+are unset (YAML wins when both are set).
 
 ## Setup
 
@@ -190,7 +206,7 @@ cp cmd/config/configs.yaml cmd/config.local/configs.yaml
 # edit it: token, keys, jira project, model, roster
 
 CONFIG_PATH=./cmd/config.local go run ./cmd/app
-# or: go build -o server ./cmd/app && ./server
+# or: go build -mod=vendor -o server ./cmd/app && ./server
 ```
 
 Docker — copy `docker-compose.example.yml` to `docker-compose.yml`, put your
@@ -210,13 +226,14 @@ task-created DMs, and their private `/tasks` inbox.
 
 ## Tuning detection quality
 
-Add real examples from your group (tasks *and* chit-chat) to `systemPrompt`
-in `internal/classifier/prompts.go` — a handful of representative examples
-beats any amount of prompt engineering. Other knobs:
+Add real examples from your group (tasks *and* chit-chat) to `systemPrompt` /
+`extractSystemPrompt` in `internal/classifier/prompts.go`. Other knobs:
 
-- `llm.model` — stronger model = fewer false positives.
-- Priority lands in the issue description, not the Jira Priority field (field
-  setups vary). To map it: add `"priority": {"name": ...}` in `internal/jira/jira.go`.
+- `llm.model` — stronger model = better drafts and `kind`/`assignee`/`priority` suggestions.
+- `jira.map_priority: true` — populates Jira's `priority` field using the
+  chosen priority name (`Highest`/`High`/`Medium`/`Low`); leave `false` if your
+  project's Create screen hides the Priority field or uses custom priority names
+  (priority is always included in the Jira description).
 - The kind → issue-type mapping lives in `kindToType` in
   `internal/jira/jira.go` — adjust the preference order to your project's types.
 
@@ -225,8 +242,9 @@ beats any amount of prompt engineering. Other knobs:
 - Anyone in an allowed group can run the wizard and press its buttons
   (restrict by checking `q.From.ID` if needed — `HandleCallback` in
   `internal/chat/handlers.go`). The private inbox is roster-gated.
-- Nothing is persisted: a restart loses buffered-but-unclassified messages,
-  tasks still awaiting a button, and any in-flight wizard or sub-task draft.
+- In-flight review wizards and private sub-task/comment drafts live in memory
+  only and are lost on restart (`update_offset` and posted Create/Discard task
+  cards with their attachments are persisted when `state_file` is enabled).
 - Sub-tasks can't nest (Jira rejects a sub-task parent); the error surfaces
   on the confirm card.
 - Jira descriptions and comments use wiki markup; raw `*`/`{` from chat
