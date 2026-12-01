@@ -23,10 +23,17 @@ func confirmation(t *PendingTask) string {
 	if t.Assignee != "" {
 		assignee = t.Assignee
 	}
+	kind := format.OrDefault(t.Kind, "task")
+	extra := ""
+	if len(t.Attachments) == 1 {
+		extra = "\n📎 " + html.EscapeString(t.Attachments[0].FileName)
+	} else if len(t.Attachments) > 1 {
+		extra = fmt.Sprintf("\n📎 %d attachments", len(t.Attachments))
+	}
 	return "🆕 <b>Task detected</b>\n\n" +
 		"<b>" + html.EscapeString(t.Title) + "</b>\n" +
 		html.EscapeString(format.TruncRunes(t.Description, 600)) + "\n\n" +
-		"👤 " + html.EscapeString(assignee) + "\n" +
+		"🏷️ " + html.EscapeString(kind) + " · 👤 " + html.EscapeString(assignee) + extra + "\n" +
 		"by " + html.EscapeString(who) +
 		" · priority " + html.EscapeString(t.Priority) +
 		" · confidence " + strconv.Itoa(int(t.Confidence*100)) + "%"
@@ -141,13 +148,34 @@ func confirmEditKeyboard(prefix string) *telegram.InlineKeyboard {
 	}}}
 }
 
+// kindKeyboard lets the user pick the issue kind, marking the AI suggestion.
+func kindKeyboard(recommended string) *telegram.InlineKeyboard {
+	mark := func(kind, label string) string {
+		if strings.EqualFold(kind, recommended) {
+			return "⭐ " + label
+		}
+		return label
+	}
+	return &telegram.InlineKeyboard{InlineKeyboard: [][]telegram.InlineButton{
+		{{Text: mark("task", "📋 Task"), CallbackData: "wiz:kind:task"},
+			{Text: mark("bug", "🐛 Bug"), CallbackData: "wiz:kind:bug"}},
+		{{Text: mark("feature", "✨ Feature"), CallbackData: "wiz:kind:feature"},
+			{Text: mark("chore", "🔧 Chore"), CallbackData: "wiz:kind:chore"}},
+	}}
+}
+
 // assigneeKeyboard lists the configured roster in config order (one button
-// per row so long names stay readable) plus the unassigned option.
-func assigneeKeyboard(roster []configs.Assignee) *telegram.InlineKeyboard {
+// per row so long names stay readable) plus the unassigned option, marking
+// the AI-suggested assignee if present.
+func assigneeKeyboard(roster []configs.Assignee, recommended string) *telegram.InlineKeyboard {
 	rows := make([][]telegram.InlineButton, 0, len(roster)+1)
 	for i, a := range roster {
+		prefix := "👤 "
+		if recommended != "" && strings.EqualFold(a.Name, recommended) {
+			prefix = "⭐ 👤 "
+		}
 		rows = append(rows, []telegram.InlineButton{
-			{Text: "👤 " + a.Display(), CallbackData: fmt.Sprintf("wiz:assign:%d", i)},
+			{Text: prefix + a.Display(), CallbackData: fmt.Sprintf("wiz:assign:%d", i)},
 		})
 	}
 	rows = append(rows, []telegram.InlineButton{
@@ -156,13 +184,20 @@ func assigneeKeyboard(roster []configs.Assignee) *telegram.InlineKeyboard {
 	return &telegram.InlineKeyboard{InlineKeyboard: rows}
 }
 
-// priorityKeyboard is the last review step before the confirmation card.
-func priorityKeyboard() *telegram.InlineKeyboard {
+// priorityKeyboard is the last review step before the confirmation card,
+// marking the AI-suggested priority if present.
+func priorityKeyboard(recommended string) *telegram.InlineKeyboard {
+	mark := func(level, label string) string {
+		if strings.EqualFold(level, recommended) {
+			return "⭐ " + label
+		}
+		return label
+	}
 	return &telegram.InlineKeyboard{InlineKeyboard: [][]telegram.InlineButton{
-		{{Text: "🔴 Highest", CallbackData: "wiz:prio:highest"},
-			{Text: "🟠 High", CallbackData: "wiz:prio:high"}},
-		{{Text: "🟡 Medium", CallbackData: "wiz:prio:medium"},
-			{Text: "⚪️ Low", CallbackData: "wiz:prio:low"}},
+		{{Text: mark("highest", "🔴 Highest"), CallbackData: "wiz:prio:highest"},
+			{Text: mark("high", "🟠 High"), CallbackData: "wiz:prio:high"}},
+		{{Text: mark("medium", "🟡 Medium"), CallbackData: "wiz:prio:medium"},
+			{Text: mark("low", "⚪️ Low"), CallbackData: "wiz:prio:low"}},
 	}}
 }
 

@@ -4,7 +4,8 @@ package configs
 // The file is mounted read-only from the host configs dir in production —
 // nothing is read from the environment except CONFIG_PATH.
 type Config struct {
-	Telegram struct {
+	StateFile string `yaml:"state_file"` // JSON state file for restart persistence ("off" disables)
+	Telegram  struct {
 		Token        string  `yaml:"token"`
 		Proxy        string  `yaml:"proxy"` // HTTP(S) proxy for Telegram traffic only
 		AllowedChats []int64 `yaml:"allowed_chats"`
@@ -22,7 +23,8 @@ type Config struct {
 		AccessToken string     `yaml:"access_token"` // Jira Personal Access Token (bearer auth)
 		ProjectKey  string     `yaml:"project_key"`
 		IssueType   string     `yaml:"issue_type"`
-		Assignees   []Assignee `yaml:"assignees"` // assignee picker roster, in button order
+		MapPriority bool       `yaml:"map_priority"` // also send priority to Jira's priority field
+		Assignees   []Assignee `yaml:"assignees"`    // assignee picker roster, in button order
 	}
 }
 

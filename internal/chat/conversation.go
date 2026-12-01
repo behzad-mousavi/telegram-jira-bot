@@ -29,6 +29,7 @@ const (
 	titleEditMsg      = "📝 Type the new title:"
 	descRecMsg        = "📝 Suggested description:"
 	descEditMsg       = "📝 Type the new description:"
+	kindMsg           = "🏷️ Type:"
 	assigneeMsg       = "👤 Assignee:"
 	priorityMsg       = "⚡ Priority:"
 	subtaskPrompt     = "📝 Type the sub-task title:"
@@ -64,6 +65,7 @@ const (
 	stepTitleEdit                        // waiting for a typed title replacement
 	stepDescConfirm                      // waiting on wiz:dok / wiz:dedit
 	stepDescEdit                         // waiting for a typed description replacement
+	stepKind                             // waiting on wiz:kind:*
 	stepAssignee                         // waiting on wiz:assign:*
 	stepPriority                         // waiting on wiz:prio:*
 	stepSubtaskTitle                     // private inbox: waiting for a sub-task title
@@ -85,15 +87,19 @@ type wizard struct {
 	chatTitle     string
 	author        string // display name of the user running the review
 	step          wizardStep
-	srcMsgID      int64  // message that started this review; 0 for menu-started
-	photoFileID   string // photo attached to the trigger message; "" = none
-	subtaskParent string // Jira key the private-inbox prompt targets (sub-task/comment)
-	subtaskTitle  string // sub-task draft title
-	subtaskDesc   string // sub-task draft description (both set once the confirm card is up)
-	taskText      string // the original free-form message
-	title         string // current (recommended or edited) title
-	desc          string // current description
-	assignee      string // chosen roster handle, "" = unassigned
+	srcMsgID      int64        // message that started this review; 0 for menu-started
+	attachments   []Attachment // photos/documents attached to trigger or quoted messages
+	subtaskParent string       // Jira key the private-inbox prompt targets (sub-task/comment)
+	subtaskTitle  string       // sub-task draft title
+	subtaskDesc   string       // sub-task draft description (both set once the confirm card is up)
+	taskText      string       // the original free-form message
+	title         string       // current (recommended or edited) title
+	desc          string       // current description
+	kind          string       // chosen kind ("task" | "bug" | "feature" | "chore")
+	recKind       string       // AI-recommended kind
+	recAssignee   string       // AI-recommended roster handle
+	recPriority   string       // AI-recommended priority
+	assignee      string       // chosen roster handle, "" = unassigned
 	updated       time.Time
 }
 
@@ -131,6 +137,7 @@ func (c *conversationStore) start(k convKey, chatTitle, author string) bool {
 		userID:    k.userID,
 		chatTitle: chatTitle,
 		author:    author,
+		kind:      "task",
 		step:      stepAwaitText,
 		updated:   now,
 	}
@@ -169,6 +176,7 @@ func (c *conversationStore) get(k convKey) *wizard {
 		return nil
 	}
 	cp := *w
+	cp.attachments = append([]Attachment(nil), w.attachments...)
 	return &cp
 }
 
@@ -181,6 +189,7 @@ func (c *conversationStore) save(w *wizard) {
 		return
 	}
 	cp := *w
+	cp.attachments = append([]Attachment(nil), w.attachments...)
 	cp.updated = time.Now()
 	c.active[k] = &cp
 }
@@ -201,10 +210,9 @@ func (b *Bot) roster() []configs.Assignee {
 
 // startReview drafts a task from taskText and asks whether to create it.
 // The LLM call is best-effort: on failure the flow continues with empty
-// recommendations and the user types both fields. photoFileID ("" = none) is
-// the largest size of a photo attached to the triggering message — it rides
-// along to the created Jira issue.
-func (b *Bot) startReview(chatID, threadID, userID int64, chatTitle, author, taskText string, srcMsgID int64, photoFileID string) {
+// recommendations and the user types both fields. attachments ride along to
+// the created Jira issue.
+func (b *Bot) startReview(chatID, threadID, userID int64, chatTitle, author, taskText string, srcMsgID int64, attachments []Attachment) {
 	k := convKey{chatID, userID}
 	if !b.convs.start(k, chatTitle, author) {
 		_ = b.tg.SendMessage(chatID, threadID, busyMsg, nil)
@@ -214,15 +222,22 @@ func (b *Bot) startReview(chatID, threadID, userID int64, chatTitle, author, tas
 	w.threadID = threadID
 	w.taskText = taskText
 	w.srcMsgID = srcMsgID
-	w.photoFileID = photoFileID
+	w.attachments = append([]Attachment(nil), attachments...)
 	w.step = stepAskCreate
 	b.convs.save(w)
-	rec, err := b.clf.ExtractTask(taskText)
+	rec, err := b.clf.ExtractTask(taskText, b.roster())
 	if err != nil {
 		log.Printf("extract task for chat %d failed, continuing without recommendation: %v", chatID, err)
 	}
 	w.title = rec.Title
 	w.desc = rec.Description
+	w.recKind = rec.Kind
+	if w.recKind == "" {
+		w.recKind = "task"
+	}
+	w.kind = w.recKind
+	w.recAssignee = rec.Assignee
+	w.recPriority = rec.Priority
 	b.convs.save(w)
 	b.sendTo(w, askCreateMsg, yesNoKeyboard())
 }
@@ -232,7 +247,7 @@ func (b *Bot) startReview(chatID, threadID, userID int64, chatTitle, author, tas
 // in-flight drafts from the old text are dropped. Only the wizard started
 // by that same message may be replaced; an unrelated or menu-started
 // review is busy. Re-edits that land identical text are ignored.
-func (b *Bot) restartFromEdit(chatID, threadID, userID int64, chatTitle, author, taskText string, srcMsgID int64, photoFileID string) {
+func (b *Bot) restartFromEdit(chatID, threadID, userID int64, chatTitle, author, taskText string, srcMsgID int64, attachments []Attachment) {
 	k := convKey{chatID, userID}
 	if w := b.convs.get(k); w != nil {
 		if w.srcMsgID != srcMsgID {
@@ -244,12 +259,16 @@ func (b *Bot) restartFromEdit(chatID, threadID, userID int64, chatTitle, author,
 		}
 		b.convs.remove(k)
 	}
-	b.startReview(chatID, threadID, userID, chatTitle, author, taskText, srcMsgID, photoFileID)
+	b.startReview(chatID, threadID, userID, chatTitle, author, taskText, srcMsgID, attachments)
 }
 
 // beginReviewFromMenu opens the task-text prompt for the user who pressed
 // the ➕ menu button. Called from HandleCallback's "wiz:new_task" branch.
 func (b *Bot) beginReviewFromMenu(chatID, threadID, userID int64, chatTitle, author string) {
+	b.beginReviewFromMenuWithAttachments(chatID, threadID, userID, chatTitle, author, nil)
+}
+
+func (b *Bot) beginReviewFromMenuWithAttachments(chatID, threadID, userID int64, chatTitle, author string, attachments []Attachment) {
 	k := convKey{chatID, userID}
 	if !b.convs.start(k, chatTitle, author) {
 		_ = b.tg.SendMessage(chatID, threadID, busyMsg, nil)
@@ -257,6 +276,7 @@ func (b *Bot) beginReviewFromMenu(chatID, threadID, userID int64, chatTitle, aut
 	}
 	w := b.convs.get(k)
 	w.threadID = threadID
+	w.attachments = append([]Attachment(nil), attachments...)
 	b.convs.save(w)
 	b.sendTo(w, taskTextPrompt+cancelHint, nil)
 }
@@ -444,20 +464,17 @@ func (b *Bot) handleWizardInput(chatID, userID int64, msg *telegram.Message) boo
 
 	switch w.step {
 	case stepAwaitText:
-		photo := w.photoFileID
-		if p := largestPhotoID(msg); p != "" {
-			photo = p
-		}
+		atts := mergeAttachments(w.attachments, attachmentsOf(msg))
 		b.convs.remove(k) // startReview re-registers below
-		b.startReview(chatID, w.threadID, userID, w.chatTitle, w.author, text, 0, photo)
+		b.startReview(chatID, w.threadID, userID, w.chatTitle, w.author, text, 0, atts)
 	case stepTitleEdit:
 		w.title = text
 		b.sendDescStep(w)
 	case stepDescEdit:
 		w.desc = text
-		w.step = stepAssignee
+		w.step = stepKind
 		b.convs.save(w)
-		b.sendTo(w, assigneeMsg, assigneeKeyboard(b.roster()))
+		b.sendTo(w, kindMsg, kindKeyboard(w.recKind))
 	}
 	return true
 }
@@ -575,10 +592,10 @@ func (b *Bot) handleWizardCallback(q *telegram.CallbackQuery) bool {
 			return true
 		}
 		_ = b.tg.AnswerCallback(q.ID, "", false)
-		w.step = stepAssignee
+		w.step = stepKind
 		b.convs.save(w)
 		retire(descRecMsg + "\n" + htmlEscape(w.desc))
-		b.sendTo(w, assigneeMsg, assigneeKeyboard(b.roster()))
+		b.sendTo(w, kindMsg, kindKeyboard(w.recKind))
 	case "wiz:dedit":
 		if w.step != stepDescConfirm {
 			_ = b.tg.AnswerCallback(q.ID, "Already handled.", false)
@@ -592,6 +609,33 @@ func (b *Bot) handleWizardCallback(q *telegram.CallbackQuery) bool {
 			descEditMsg+"\n\n"+htmlEscape(w.desc)+cancelHint,
 			telegram.ForceReply{ForceReply: true, InputFieldPlaceholder: "New description (or edit the quoted one)"})
 	default:
+		if kind, ok := strings.CutPrefix(q.Data, "wiz:kind:"); ok {
+			if w.step != stepKind {
+				_ = b.tg.AnswerCallback(q.ID, "Already handled.", false)
+				return true
+			}
+			var label string
+			switch kind {
+			case "task":
+				label = "📋 Task"
+			case "bug":
+				label = "🐛 Bug"
+			case "feature":
+				label = "✨ Feature"
+			case "chore":
+				label = "🔧 Chore"
+			default:
+				_ = b.tg.AnswerCallback(q.ID, "", false)
+				return true
+			}
+			_ = b.tg.AnswerCallback(q.ID, "", false)
+			w.kind = kind
+			w.step = stepAssignee
+			b.convs.save(w)
+			retire(kindMsg + " " + label)
+			b.sendTo(w, assigneeMsg, assigneeKeyboard(b.roster(), w.recAssignee))
+			return true
+		}
 		if rest, ok := strings.CutPrefix(q.Data, "wiz:assign:"); ok {
 			if w.step != stepAssignee {
 				_ = b.tg.AnswerCallback(q.ID, "Already handled.", false)
@@ -618,7 +662,7 @@ func (b *Bot) handleWizardCallback(q *telegram.CallbackQuery) bool {
 			_ = b.tg.AnswerCallback(q.ID, "", false)
 			w.step = stepPriority
 			b.convs.save(w)
-			b.sendTo(w, priorityMsg, priorityKeyboard())
+			b.sendTo(w, priorityMsg, priorityKeyboard(w.recPriority))
 			return true
 		}
 		if level, ok := strings.CutPrefix(q.Data, "wiz:prio:"); ok {
@@ -636,7 +680,8 @@ func (b *Bot) handleWizardCallback(q *telegram.CallbackQuery) bool {
 			prio := strings.ToUpper(level[:1]) + level[1:]
 			retire(priorityMsg + " " + prio)
 			b.convs.remove(k) // before posting so a failure can't double-fire
-			t := b.tasks.NewManualTask(chatID, w.chatTitle, w.title, w.desc, w.assignee, prio, w.author, w.taskText, w.photoFileID)
+			t := b.tasks.NewManualTask(chatID, w.chatTitle, w.title, w.desc, w.kind, w.assignee, prio, w.author, w.taskText, w.attachments)
+			b.persistQuietly()
 			if err := b.sendToChecked(w, confirmation(t), keyboard(t.ID, b.cfg.Jira.ProjectKey)); err != nil {
 				log.Printf("post review-flow confirmation for chat %d: %v", chatID, err)
 			}

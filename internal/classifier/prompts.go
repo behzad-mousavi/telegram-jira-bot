@@ -81,7 +81,7 @@ Answer:
 const extractSystemPrompt = `You turn a single Telegram message into a draft Jira task.
 
 The message was written by a team member who explicitly asked the bot to create a task.
-Return a JSON object with "title" and "description".
+Return a JSON object with "title", "description", "kind", "priority", and "assignee".
 
 Rules:
 - Title: imperative and specific, max ~80 characters, in the same language as the message.
@@ -90,14 +90,22 @@ Rules:
   error messages).
 - Never invent details the message does not contain. Prefer a short honest description
   over a padded one.
-- Do not normalize names: keep people's names exactly as the message wrote them.
+- Do not normalize names in title/description: keep people's names exactly as written.
+- kind: "bug" for defects/crashes/broken behavior, "feature" for new capabilities or
+  improvements, "chore" for maintenance/cleanup, "task" for everything else.
+- priority: "highest" = production down / data loss / security; "high" = urgent / this week;
+  "medium" = normal work; "low" = nice to have / non-urgent.
+- assignee: if a team roster is provided and the message clearly names one of them to do
+  the work, return that exact roster handle; otherwise "".
 
 Example:
 
 Message from @sam: @bot have Ali fix the login black-screen bug by Friday
+Team roster:
+- ali (Ali)
 
 Answer:
-{"title": "Fix login black-screen bug by Friday", "description": "Ali must fix the login bug by Friday. Users see a black screen after attempting to sign in. Requested by @sam."}`
+{"title": "Fix login black-screen bug by Friday", "description": "Ali must fix the login bug by Friday. Users see a black screen after attempting to sign in. Requested by @sam.", "kind": "bug", "priority": "high", "assignee": "ali"}`
 
 // extractSchemaJSON is the output schema for ExtractTask — same structured-
 // output rules as tasksSchemaJSON.
@@ -106,9 +114,12 @@ const extractSchemaJSON = `{
   "additionalProperties": false,
   "properties": {
     "title": {"type": "string"},
-    "description": {"type": "string"}
+    "description": {"type": "string"},
+    "kind": {"type": "string", "enum": ["task", "bug", "feature", "chore"]},
+    "priority": {"type": "string", "enum": ["highest", "high", "medium", "low"]},
+    "assignee": {"type": "string"}
   },
-  "required": ["title", "description"]
+  "required": ["title", "description", "kind", "priority", "assignee"]
 }`
 
 // tasksSchemaJSON is the JSON Schema enforced by the API's structured-output

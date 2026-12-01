@@ -47,6 +47,9 @@ func parseConfig(data []byte) (Config, []string, error) {
 	}
 
 	// --- env fallbacks (docker-compose may inject these) ---
+	if cfg.StateFile == "" {
+		cfg.StateFile = os.Getenv("STATE_FILE")
+	}
 	if cfg.LLM.APIKey == "" {
 		cfg.LLM.APIKey = os.Getenv("ANTHROPIC_API_KEY")
 	}
@@ -55,6 +58,13 @@ func parseConfig(data []byte) (Config, []string, error) {
 	}
 
 	// --- defaults ---
+	cfg.StateFile = strings.TrimSpace(cfg.StateFile)
+	switch strings.ToLower(cfg.StateFile) {
+	case "":
+		cfg.StateFile = "state.json"
+	case "off", "none", "-":
+		cfg.StateFile = ""
+	}
 	cfg.LLM.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.LLM.BaseURL), "/")
 	if cfg.LLM.BaseURL == "" {
 		cfg.LLM.BaseURL = "https://api.anthropic.com"

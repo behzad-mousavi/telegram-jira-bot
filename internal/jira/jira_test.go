@@ -12,6 +12,7 @@ import (
 
 func TestCreateIssueHonorsConfiguredIssueTypeAndSubtaskDiscovery(t *testing.T) {
 	var createdTypes []string
+	var createdPriority string
 	var lastJQL string
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -30,12 +31,18 @@ func TestCreateIssueHonorsConfiguredIssueTypeAndSubtaskDiscovery(t *testing.T) {
 					IssueType struct {
 						Name string `json:"name"`
 					} `json:"issuetype"`
+					Priority struct {
+						Name string `json:"name"`
+					} `json:"priority"`
 				} `json:"fields"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				t.Fatalf("decode create issue: %v", err)
 			}
 			createdTypes = append(createdTypes, body.Fields.IssueType.Name)
+			if body.Fields.Priority.Name != "" {
+				createdPriority = body.Fields.Priority.Name
+			}
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"key": "PROJ-42"}`))
 		case r.URL.Path == "/rest/api/2/search":
@@ -52,10 +59,11 @@ func TestCreateIssueHonorsConfiguredIssueTypeAndSubtaskDiscovery(t *testing.T) {
 	cfg.Jira.AccessToken = "pat"
 	cfg.Jira.ProjectKey = "OR"
 	cfg.Jira.IssueType = "Story"
+	cfg.Jira.MapPriority = true
 
 	j := NewJira(cfg)
 
-	if _, _, err := j.CreateIssue("Title", "Desc", "task", "alice"); err != nil {
+	if _, _, err := j.CreateIssue("Title", "Desc", "task", "alice", "High"); err != nil {
 		t.Fatalf("CreateIssue error: %v", err)
 	}
 	if _, _, err := j.CreateSubtask("OR-1", "Sub", ""); err != nil {
@@ -67,6 +75,9 @@ func TestCreateIssueHonorsConfiguredIssueTypeAndSubtaskDiscovery(t *testing.T) {
 
 	if len(createdTypes) != 2 || createdTypes[0] != "Story" || createdTypes[1] != "Unteraufgabe" {
 		t.Fatalf("created issue types = %v, want [Story Unteraufgabe]", createdTypes)
+	}
+	if createdPriority != "High" {
+		t.Fatalf("created priority = %q, want High", createdPriority)
 	}
 	if !strings.Contains(lastJQL, `project = "OR"`) {
 		t.Fatalf("expected quoted project key in JQL, got %q", lastJQL)

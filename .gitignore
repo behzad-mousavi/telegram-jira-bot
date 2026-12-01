@@ -4,3 +4,5 @@ telegram-jira-bot
 cmd/config.local/
 cmd/server/server
 .idea/
+state.json
+state.json.tmp

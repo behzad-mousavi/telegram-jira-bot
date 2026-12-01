@@ -7,25 +7,31 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/behzad-mousavi/telegram-jira-bot/configs"
 	"github.com/behzad-mousavi/telegram-jira-bot/internal/classifier"
+	"github.com/behzad-mousavi/telegram-jira-bot/internal/format"
 	"github.com/behzad-mousavi/telegram-jira-bot/internal/jira"
 	"github.com/behzad-mousavi/telegram-jira-bot/internal/telegram"
 )
 
 // Bot wires the poll loop's handlers to their collaborators.
 type Bot struct {
-	tg        *telegram.Telegram
-	clf       *classifier.Classifier
-	jira      *jira.Jira
-	tasks     *taskStore
-	cs        *chatState
-	convs     *conversationStore
-	cfg       configs.Config
-	username  string // our @username without the '@' ("" if the bot has none)
-	botUserID int64
+	tg           *telegram.Telegram
+	clf          *classifier.Classifier
+	jira         *jira.Jira
+	tasks        *taskStore
+	cs           *chatState
+	convs        *conversationStore
+	cfg          configs.Config
+	username     string // our @username without the '@' ("" if the bot has none)
+	botUserID    int64
+	statePath    string
+	updateOffset atomic.Int64
+	saveMu       sync.Mutex
 }
 
 // NewBot assembles the handler layer. It also asks Telegram who we are —
@@ -44,7 +50,7 @@ func NewBot(tg *telegram.Telegram, clf *classifier.Classifier, j *jira.Jira, cfg
 	}); err != nil {
 		log.Printf("telegram setMyCommands: %v", err)
 	}
-	return &Bot{
+	bot := &Bot{
 		tg:        tg,
 		clf:       clf,
 		jira:      j,
@@ -54,7 +60,10 @@ func NewBot(tg *telegram.Telegram, clf *classifier.Classifier, j *jira.Jira, cfg
 		cfg:       cfg,
 		username:  strings.TrimPrefix(me.UserName, "@"),
 		botUserID: me.ID,
+		statePath: cfg.StateFile,
 	}
+	bot.loadState()
+	return bot
 }
 
 // HandleMessage filters one incoming update and dispatches commands, mentions,
@@ -115,18 +124,33 @@ func (b *Bot) HandleMessage(msg *telegram.Message) {
 		log.Printf("observed chat_id=%d title=%q", msg.Chat.ID, msg.Chat.Title)
 	}
 
-	// A bare mention of us opens the operation menu; a mention leading other
-	// text starts the AI review flow. These are the only entrypoints to task
-	// creation — ordinary chat no longer feeds the classifier. Media messages
-	// carry their text in Caption — the mention and the task text come from
-	// there (msg.Text is empty for them).
+	// A bare mention of us opens the operation menu (or starts a review when
+	// replying to a quoted message); a mention leading other text starts the
+	// AI review flow. Media messages carry their text in Caption.
 	if b.mentioned(msg) {
+		if rCtx, rAtts, ok := replyContext(msg); ok && msg.From != nil {
+			atts := mergeAttachments(attachmentsOf(msg), rAtts)
+			if rCtx != "" {
+				b.startReview(msg.Chat.ID, msg.ThreadID, msg.From.ID, msg.Chat.Title, authorOf(msg), rCtx, msg.MessageID, atts)
+			} else {
+				b.beginReviewFromMenuWithAttachments(msg.Chat.ID, msg.ThreadID, msg.From.ID, msg.Chat.Title, authorOf(msg), atts)
+			}
+			return
+		}
 		_ = b.tg.SendMessage(msg.Chat.ID, msg.ThreadID, menuText, menuKeyboard())
 		return
 	}
 	if taskText, ok := b.mentionWithText(msg); ok {
 		if msg.From != nil {
-			b.startReview(msg.Chat.ID, msg.ThreadID, msg.From.ID, msg.Chat.Title, authorOf(msg), taskText, msg.MessageID, largestPhotoID(msg))
+			var rAtts []Attachment
+			if rCtx, ra, hasReply := replyContext(msg); hasReply {
+				rAtts = ra
+				if rCtx != "" {
+					taskText = rCtx + "\n\nRequest from " + authorOf(msg) + ":\n" + taskText
+				}
+			}
+			atts := mergeAttachments(attachmentsOf(msg), rAtts)
+			b.startReview(msg.Chat.ID, msg.ThreadID, msg.From.ID, msg.Chat.Title, authorOf(msg), taskText, msg.MessageID, atts)
 		}
 		return
 	}
@@ -149,16 +173,31 @@ func (b *Bot) HandleEditedMessage(msg *telegram.Message) {
 		return
 	}
 	if b.mentioned(msg) {
+		if rCtx, rAtts, ok := replyContext(msg); ok && msg.From != nil && rCtx != "" {
+			atts := mergeAttachments(attachmentsOf(msg), rAtts)
+			b.restartFromEdit(msg.Chat.ID, msg.ThreadID, msg.From.ID, msg.Chat.Title, authorOf(msg), rCtx, msg.MessageID, atts)
+			return
+		}
 		_ = b.tg.SendMessage(msg.Chat.ID, msg.ThreadID, menuText, menuKeyboard())
 		return
 	}
 	if taskText, ok := b.mentionWithText(msg); ok {
 		if msg.From != nil {
-			b.restartFromEdit(msg.Chat.ID, msg.ThreadID, msg.From.ID, msg.Chat.Title, authorOf(msg), taskText, msg.MessageID, largestPhotoID(msg))
+			var rAtts []Attachment
+			if rCtx, ra, hasReply := replyContext(msg); hasReply {
+				rAtts = ra
+				if rCtx != "" {
+					taskText = rCtx + "\n\nRequest from " + authorOf(msg) + ":\n" + taskText
+				}
+			}
+			atts := mergeAttachments(attachmentsOf(msg), rAtts)
+			b.restartFromEdit(msg.Chat.ID, msg.ThreadID, msg.From.ID, msg.Chat.Title, authorOf(msg), taskText, msg.MessageID, atts)
 		}
 		return
 	}
 }
+
+const maxTelegramFileBytes = 20 << 20 // 20 MB Telegram Bot API download cap
 
 // largestPhotoID returns the file_id of the largest photo size Telegram
 // sent with the message (the array is ascending but not guaranteed ordered
@@ -173,6 +212,63 @@ func largestPhotoID(msg *telegram.Message) string {
 		}
 	}
 	return best
+}
+
+// attachmentsOf collects photos and documents attached to msg.
+func attachmentsOf(msg *telegram.Message) []Attachment {
+	if msg == nil {
+		return nil
+	}
+	var atts []Attachment
+	if id := largestPhotoID(msg); id != "" {
+		atts = append(atts, Attachment{FileID: id, FileName: "photo.jpg"})
+	}
+	if msg.Document != nil && msg.Document.FileID != "" {
+		if msg.Document.FileSize == 0 || msg.Document.FileSize <= maxTelegramFileBytes {
+			atts = append(atts, Attachment{
+				FileID:   msg.Document.FileID,
+				FileName: format.OrDefault(msg.Document.FileName, "attachment"),
+			})
+		} else {
+			log.Printf("skipping document %q (%d bytes > %d cap)", msg.Document.FileName, msg.Document.FileSize, maxTelegramFileBytes)
+		}
+	}
+	return atts
+}
+
+func mergeAttachments(groups ...[]Attachment) []Attachment {
+	var out []Attachment
+	seen := make(map[string]bool)
+	for _, g := range groups {
+		for _, a := range g {
+			if a.FileID == "" || seen[a.FileID] {
+				continue
+			}
+			seen[a.FileID] = true
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// replyContext extracts quoted message text and attachments when msg is a
+// reply to a content-bearing message (ignoring empty forum-topic headers).
+func replyContext(msg *telegram.Message) (string, []Attachment, bool) {
+	if msg == nil || msg.ReplyToMessage == nil {
+		return "", nil, false
+	}
+	r := msg.ReplyToMessage
+	text, _ := textAndEntities(r)
+	text = strings.TrimSpace(text)
+	atts := attachmentsOf(r)
+	if text == "" && len(atts) == 0 {
+		return "", nil, false
+	}
+	var formatted string
+	if text != "" {
+		formatted = "Quoted message from " + authorOf(r) + ":\n" + text
+	}
+	return formatted, atts, true
 }
 
 // textAndEntities resolves where a message carries its text: photos and
@@ -297,6 +393,9 @@ func (b *Bot) FlushChat(chatID int64) {
 			log.Printf("post confirmation for chat %d: %v", chatID, err)
 		}
 	}
+	if len(tasks) > 0 {
+		b.persistQuietly()
+	}
 }
 
 // DueChats returns chats whose debounce window has elapsed.
@@ -342,6 +441,7 @@ func (b *Bot) HandleCallback(q *telegram.CallbackQuery) {
 
 	if action == "discard" {
 		b.tasks.SetStatus(id, "discarded", "")
+		b.persistQuietly()
 		if q.Message != nil {
 			_ = b.tg.EditMessageText(q.Message.Chat.ID, q.Message.MessageID,
 				"🗑️ Discarded: <b>"+html.EscapeString(task.Title)+"</b>", nil)
@@ -350,7 +450,7 @@ func (b *Bot) HandleCallback(q *telegram.CallbackQuery) {
 		return
 	}
 
-	key, url, err := b.jira.CreateIssue(task.Title, jiraDescription(task), task.Kind, task.Assignee)
+	key, url, err := b.jira.CreateIssue(task.Title, jiraDescription(task), task.Kind, task.Assignee, task.Priority)
 	if err != nil {
 		log.Printf("jira create failed: %v", err)
 		_ = b.tg.AnswerCallback(q.ID, "Jira error: "+err.Error(), true)
@@ -358,6 +458,7 @@ func (b *Bot) HandleCallback(q *telegram.CallbackQuery) {
 	}
 	task.JiraKey = key
 	b.tasks.SetStatus(id, "created", key)
+	b.persistQuietly()
 	if q.Message != nil {
 		_ = b.tg.EditMessageText(q.Message.Chat.ID, q.Message.MessageID,
 			"✅ Created <a href='"+html.EscapeString(url)+"'>"+html.EscapeString(key)+"</a>: <b>"+
@@ -366,14 +467,20 @@ func (b *Bot) HandleCallback(q *telegram.CallbackQuery) {
 	_ = b.tg.AnswerCallback(q.ID, "Created "+key, false)
 	b.notifyAssignee(task, url) // fire-and-forget; the create already succeeded
 
-	// Attach the photo that came with the review, if any. Best-effort: the
-	// issue exists now, and a failed download/upload just leaves it without
-	// the image (the user still has it in the chat).
-	if task.PhotoFileID != "" {
-		if data, err := b.tg.DownloadFile(task.PhotoFileID); err != nil {
-			log.Printf("download photo for %s failed: %v", key, err)
-		} else if err := b.jira.AttachFile(key, "photo.jpg", data); err != nil {
-			log.Printf("attach photo to %s failed: %v", key, err)
+	// Attach any photos or documents that came with the review. Best-effort:
+	// the issue exists now, and a failed download/upload just leaves it
+	// without that file (the user still has it in the chat).
+	for _, att := range task.Attachments {
+		if att.FileID == "" {
+			continue
+		}
+		data, err := b.tg.DownloadFile(att.FileID)
+		if err != nil {
+			log.Printf("download attachment %q for %s failed: %v", att.FileName, key, err)
+			continue
+		}
+		if err := b.jira.AttachFile(key, format.OrDefault(att.FileName, "attachment"), data); err != nil {
+			log.Printf("attach %q to %s failed: %v", att.FileName, key, err)
 		}
 	}
 }

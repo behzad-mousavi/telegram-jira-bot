@@ -1,12 +1,16 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"log"
 	"os"
+	"os/signal"
 	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/behzad-mousavi/telegram-jira-bot/configs"
@@ -27,27 +31,44 @@ func main() {
 	jr := jira.NewJira(cfg)
 	bot := chat.NewBot(tg, clf, jr, cfg)
 
-	// Fresh start: skip anything that queued up while the bot was offline.
-	if last, err := tg.LatestUpdateID(); err == nil && last > 0 {
+	// Resume from persisted offset when available; on a clean start, skip
+	// anything that queued up while the bot was offline.
+	if off := bot.UpdateOffset(); off > 0 {
+		skipAfter.Store(off)
+	} else if last, err := tg.LatestUpdateID(); err == nil && last > 0 {
 		skipAfter.Store(last + 1)
 	}
 
-	log.Printf("starting (chats=%s, project=%s, model=%s, proxy=%s)",
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	log.Printf("starting (chats=%s, project=%s, model=%s, proxy=%s, state=%s)",
 		chatIDsLabel(configs.AllowedChats()), cfg.Jira.ProjectKey, cfg.LLM.Model,
-		format.OrDefault(cfg.Telegram.Proxy, "none"))
+		format.OrDefault(cfg.Telegram.Proxy, "none"), format.OrDefault(cfg.StateFile, "off"))
 
 	// Main goroutine: long-poll Telegram and dispatch updates one at a time.
 	// Handling callbacks sequentially also makes double-clicks harmless —
 	// the second click sees the task already handled.
 	for {
-		updates, err := tg.PollUpdates(cursor())
+		if ctx.Err() != nil {
+			break
+		}
+		updates, err := tg.PollUpdates(ctx, cursor())
 		if err != nil {
+			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+				break
+			}
 			log.Printf("poll: %v", err)
-			time.Sleep(3 * time.Second)
+			select {
+			case <-ctx.Done():
+			case <-time.After(3 * time.Second):
+			}
 			continue
 		}
 		for _, u := range updates {
-			advance(u.UpdateID + 1)
+			next := u.UpdateID + 1
+			advance(next)
+			bot.SetUpdateOffset(next)
 			switch {
 			case u.Message != nil:
 				bot.HandleMessage(u.Message)
@@ -57,14 +78,22 @@ func main() {
 				bot.HandleCallback(u.CallbackQuery)
 			}
 		}
+		if len(updates) > 0 {
+			if err := bot.SaveState(); err != nil {
+				log.Printf("save state: %v", err)
+			}
+		}
+	}
+
+	log.Printf("shutting down, saving state...")
+	if err := bot.SaveState(); err != nil {
+		log.Printf("save state on shutdown: %v", err)
 	}
 }
 
-// envOrDefault reads CONFIG_PATH — the single environment variable the bot
-// consults; everything else comes from the YAML config file.
-// cursor/skipAfter/advance track the long-poll offset in memory only.
-// There is no persistence: after a restart the poll resumes from the newest
-// update, skipping anything that queued while the bot was down.
+// envOrDefault reads CONFIG_PATH (and STATE_FILE via configs.Init).
+// cursor/skipAfter/advance track the long-poll offset, mirrored to Bot's
+// persisted state file when enabled.
 var (
 	skipAfter atomic.Int64
 )

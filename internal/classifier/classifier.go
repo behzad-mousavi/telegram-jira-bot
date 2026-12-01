@@ -39,15 +39,31 @@ func NewClassifier(cfg configs.Config) *Classifier {
 }
 
 // Extracted is the AI draft for the mention-triggered review flow: a
-// recommended title and description the user confirms or edits.
+// recommended title, description, kind, priority, and optional assignee.
 type Extracted struct {
-	Title       string
-	Description string
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	Kind        string `json:"kind"`
+	Priority    string `json:"priority"`
+	Assignee    string `json:"assignee"`
 }
 
 // ExtractTask drafts a task from one free-form message. Errors are the
 // caller's to tolerate — the review flow falls back to manual input.
-func (c *Classifier) ExtractTask(text string) (Extracted, error) {
+func (c *Classifier) ExtractTask(text string, roster []configs.Assignee) (Extracted, error) {
+	var userMsg strings.Builder
+	userMsg.WriteString(text)
+	if len(roster) > 0 {
+		userMsg.WriteString("\n\nTeam roster (use exact handle for \"assignee\", or \"\" if unclear):\n")
+		for _, a := range roster {
+			if a.Label != "" && a.Label != a.Name {
+				fmt.Fprintf(&userMsg, "- %s (%s)\n", a.Name, a.Label)
+			} else {
+				fmt.Fprintf(&userMsg, "- %s\n", a.Name)
+			}
+		}
+	}
+
 	payload := map[string]any{
 		"model":      c.cfg.LLM.Model,
 		"max_tokens": 1024,
@@ -62,7 +78,7 @@ func (c *Classifier) ExtractTask(text string) (Extracted, error) {
 			"format": map[string]any{"type": "json_schema", "schema": json.RawMessage(extractSchemaJSON)},
 		},
 		"messages": []any{
-			map[string]any{"role": "user", "content": text},
+			map[string]any{"role": "user", "content": userMsg.String()},
 		},
 	}
 
@@ -78,7 +94,47 @@ func (c *Classifier) ExtractTask(text string) (Extracted, error) {
 	if err := json.Unmarshal([]byte(stripJSONFences(text0)), &out); err != nil {
 		return Extracted{}, fmt.Errorf("parse extractor JSON: %w (text=%q)", err, format.TruncRunes(text0, 200))
 	}
+	out.Kind = normalizeKind(out.Kind)
+	out.Priority = normalizePriority(out.Priority)
+	out.Assignee = matchAssignee(out.Assignee, roster)
 	return out, nil
+}
+
+func normalizeKind(k string) string {
+	switch strings.ToLower(strings.TrimSpace(k)) {
+	case "bug", "feature", "chore", "task":
+		return strings.ToLower(strings.TrimSpace(k))
+	default:
+		return "task"
+	}
+}
+
+func normalizePriority(p string) string {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "highest":
+		return "Highest"
+	case "high":
+		return "High"
+	case "medium":
+		return "Medium"
+	case "low":
+		return "Low"
+	default:
+		return ""
+	}
+}
+
+func matchAssignee(raw string, roster []configs.Assignee) string {
+	q := strings.TrimSpace(strings.TrimPrefix(raw, "@"))
+	if q == "" {
+		return ""
+	}
+	for _, a := range roster {
+		if strings.EqualFold(a.Name, q) || (a.Label != "" && strings.EqualFold(a.Label, q)) {
+			return a.Name
+		}
+	}
+	return ""
 }
 
 // post sends one Messages API request and returns the raw response body.

@@ -346,7 +346,7 @@ func (j *Jira) TransitionIDFor(issueKey, wantName string) (string, error) {
 
 // CreateIssue files one issue and returns its key and browse URL. An empty
 // assignee leaves the issue unassigned.
-func (j *Jira) CreateIssue(summary, description, kind, assignee string) (key, url string, err error) {
+func (j *Jira) CreateIssue(summary, description, kind, assignee, priority string) (key, url string, err error) {
 	fields := map[string]any{
 		"project":     map[string]string{"key": j.cfg.Jira.ProjectKey},
 		"issuetype":   map[string]string{"name": j.issueTypeFor(kind)},
@@ -355,6 +355,9 @@ func (j *Jira) CreateIssue(summary, description, kind, assignee string) (key, ur
 	}
 	if assignee != "" {
 		fields["assignee"] = map[string]string{"name": assignee}
+	}
+	if j.cfg.Jira.MapPriority && priority != "" {
+		fields["priority"] = map[string]string{"name": priority}
 	}
 	return j.createIssue(fields)
 }

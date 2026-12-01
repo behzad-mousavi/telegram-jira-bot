@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -41,6 +42,14 @@ type Entity struct {
 	User   *User  `json:"user"` // text_mention only
 }
 
+// Document represents a general file attached to a message.
+type Document struct {
+	FileID   string `json:"file_id"`
+	FileName string `json:"file_name"`
+	MimeType string `json:"mime_type"`
+	FileSize int64  `json:"file_size"`
+}
+
 type Message struct {
 	MessageID       int64       `json:"message_id"`
 	From            *User       `json:"from"`        // nil for anonymous/admin messages
@@ -51,6 +60,8 @@ type Message struct {
 	Entities        []Entity    `json:"entities"`          // entities of Text
 	CaptionEntities []Entity    `json:"caption_entities"`  // entities of Caption
 	Photo           []PhotoSize `json:"photo"`             // sizes of one attached photo, ascending
+	Document        *Document   `json:"document"`          // attached file (logs, PDFs, screenshots)
+	ReplyToMessage  *Message    `json:"reply_to_message"`  // quoted parent message, if any
 	ThreadID        int64       `json:"message_thread_id"` // forum topic; 0 outside topics
 	EditDate        int64       `json:"edit_date"`         // nonzero when this is an edited_message
 }
@@ -132,6 +143,10 @@ func NewWithBaseURL(token, baseURL string) *Telegram {
 
 // call posts one Bot API method and unwraps {"ok":true,"result":...}.
 func (t *Telegram) call(client *http.Client, method string, payload any) (json.RawMessage, error) {
+	return t.callContext(context.Background(), client, method, payload)
+}
+
+func (t *Telegram) callContext(ctx context.Context, client *http.Client, method string, payload any) (json.RawMessage, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
@@ -140,7 +155,7 @@ func (t *Telegram) call(client *http.Client, method string, payload any) (json.R
 	if base == "" {
 		base = "https://api.telegram.org"
 	}
-	req, err := http.NewRequest("POST", base+"/bot"+t.token+"/"+method, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, "POST", base+"/bot"+t.token+"/"+method, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -233,8 +248,8 @@ func EntityText(text string, e Entity) string {
 
 // PollUpdates long-polls for updates after the given offset
 // (Telegram blocks up to 50s waiting for new ones).
-func (t *Telegram) PollUpdates(offset int64) ([]Update, error) {
-	raw, err := t.call(t.poll, "getUpdates", map[string]any{
+func (t *Telegram) PollUpdates(ctx context.Context, offset int64) ([]Update, error) {
+	raw, err := t.callContext(ctx, t.poll, "getUpdates", map[string]any{
 		"offset":          offset,
 		"timeout":         50,
 		"allowed_updates": []string{"message", "edited_message", "callback_query"},

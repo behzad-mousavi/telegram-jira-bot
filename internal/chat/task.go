@@ -5,32 +5,40 @@ import (
 	"time"
 
 	"github.com/behzad-mousavi/telegram-jira-bot/internal/classifier"
+	"github.com/behzad-mousavi/telegram-jira-bot/internal/format"
 )
 
 // SourceMsg records the chat message a detected task came from.
 type SourceMsg struct {
-	ID     int64
-	Author string
-	Text   string
+	ID     int64  `json:"id,omitempty"`
+	Author string `json:"author"`
+	Text   string `json:"text"`
+}
+
+// Attachment is one Telegram file (photo or document) queued to attach to Jira.
+type Attachment struct {
+	FileID   string `json:"file_id"`
+	FileName string `json:"file_name"`
 }
 
 // PendingTask is a detected task waiting on a Create/Discard button press.
-// In-memory only — unconfirmed tasks do not survive a restart.
+// Persisted via Bot.SaveState when state_file is configured.
 type PendingTask struct {
-	ID          int64
-	ChatID      int64
-	ChatTitle   string
-	Title       string
-	Description string
-	Priority    string
-	Kind        string
-	Assignee    string // Jira username, "" = unassigned
-	Confidence  float64
-	PhotoFileID string // photo attached to the trigger message; "" = none
-	Sources     []SourceMsg
-	CreatedAt   time.Time
-	Status      string // "pending" | "created" | "discarded"
-	JiraKey     string
+	ID          int64        `json:"id"`
+	ChatID      int64        `json:"chat_id"`
+	ChatTitle   string       `json:"chat_title"`
+	Title       string       `json:"title"`
+	Description string       `json:"description"`
+	Priority    string       `json:"priority"`
+	Kind        string       `json:"kind"`
+	Assignee    string       `json:"assignee,omitempty"` // Jira username, "" = unassigned
+	Confidence  float64      `json:"confidence"`
+	PhotoFileID string       `json:"photo_file_id,omitempty"` // legacy field migrated to Attachments on load
+	Attachments []Attachment `json:"attachments,omitempty"`
+	Sources     []SourceMsg  `json:"sources,omitempty"`
+	CreatedAt   time.Time    `json:"created_at"`
+	Status      string       `json:"status"` // "pending" | "created" | "discarded"
+	JiraKey     string       `json:"jira_key,omitempty"`
 }
 
 const (
@@ -106,13 +114,13 @@ func (s *taskStore) NewTask(chatID int64, chatTitle string, task classifier.Task
 }
 
 // NewManualTask stores a user-authored (review flow) task and returns it
-// with its ID assigned. It shares the store and id sequence with detected
-// tasks; the fields the LLM would normally fill get fixed, honest defaults.
-func (s *taskStore) NewManualTask(chatID int64, chatTitle, title, description, assignee, priority, author, taskText, photoFileID string) *PendingTask {
+// with its ID assigned.
+func (s *taskStore) NewManualTask(chatID int64, chatTitle, title, description, kind, assignee, priority, author, taskText string, attachments []Attachment) *PendingTask {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now().UTC()
 	s.pruneLocked(now)
+	atts := append([]Attachment(nil), attachments...)
 	t := &PendingTask{
 		ID:          s.nextID,
 		ChatID:      chatID,
@@ -120,10 +128,10 @@ func (s *taskStore) NewManualTask(chatID int64, chatTitle, title, description, a
 		Title:       title,
 		Description: description,
 		Priority:    priority,
-		Kind:        "task",
+		Kind:        format.OrDefault(kind, "task"),
 		Assignee:    assignee,
 		Confidence:  1.0,
-		PhotoFileID: photoFileID,
+		Attachments: atts,
 		Sources:     []SourceMsg{{Author: author, Text: taskText}},
 		CreatedAt:   now,
 		Status:      "pending",
@@ -143,6 +151,8 @@ func (s *taskStore) Get(id int64) *PendingTask {
 		return nil
 	}
 	cp := *t
+	cp.Attachments = append([]Attachment(nil), t.Attachments...)
+	cp.Sources = append([]SourceMsg(nil), t.Sources...)
 	return &cp
 }
 
@@ -154,4 +164,45 @@ func (s *taskStore) SetStatus(id int64, status, jiraKey string) {
 		t.Status = status
 		t.JiraKey = jiraKey
 	}
+}
+
+func (s *taskStore) snapshot() (int64, []PendingTask) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneLocked(time.Now().UTC())
+	out := make([]PendingTask, 0, len(s.pending))
+	for _, t := range s.pending {
+		cp := *t
+		cp.Attachments = append([]Attachment(nil), t.Attachments...)
+		cp.Sources = append([]SourceMsg(nil), t.Sources...)
+		out = append(out, cp)
+	}
+	return s.nextID, out
+}
+
+func (s *taskStore) restore(nextID int64, tasks []PendingTask) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pending = make(map[int64]*PendingTask, len(tasks))
+	var maxID int64
+	for _, t := range tasks {
+		cp := t
+		if cp.PhotoFileID != "" && len(cp.Attachments) == 0 {
+			cp.Attachments = []Attachment{{FileID: cp.PhotoFileID, FileName: "photo.jpg"}}
+			cp.PhotoFileID = ""
+		}
+		cp.Attachments = append([]Attachment(nil), cp.Attachments...)
+		cp.Sources = append([]SourceMsg(nil), cp.Sources...)
+		s.pending[cp.ID] = &cp
+		if cp.ID > maxID {
+			maxID = cp.ID
+		}
+	}
+	if nextID <= maxID {
+		nextID = maxID + 1
+	}
+	if nextID < 1 {
+		nextID = 1
+	}
+	s.nextID = nextID
 }

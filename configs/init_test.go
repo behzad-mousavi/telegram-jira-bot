@@ -6,6 +6,7 @@ func TestParseConfigDefaultsAndTrim(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "")
 	t.Setenv("ANTHROPIC_BASE_URL", "")
 	t.Setenv("ANTHROPIC_MODEL", "")
+	t.Setenv("STATE_FILE", "")
 
 	yamlData := []byte(`
 telegram:
@@ -36,12 +37,19 @@ jira:
 	if cfg.Jira.IssueType != "Task" {
 		t.Errorf("Jira.IssueType = %q, want Task", cfg.Jira.IssueType)
 	}
+	if cfg.StateFile != "state.json" {
+		t.Errorf("StateFile = %q, want state.json", cfg.StateFile)
+	}
+	if cfg.Jira.MapPriority {
+		t.Errorf("Jira.MapPriority = true, want false by default")
+	}
 }
 
 func TestParseConfigEnvFallbackAndYAMLPrecedence(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "env-key")
 	t.Setenv("ANTHROPIC_BASE_URL", "https://env.example.com/")
 	t.Setenv("ANTHROPIC_MODEL", "env-model")
+	t.Setenv("STATE_FILE", "/data/env-state.json")
 
 	yamlData := []byte(`
 telegram:
@@ -52,6 +60,7 @@ jira:
   base_url: "https://jira.example.com"
   access_token: "pat"
   project_key: "PROJ"
+  map_priority: true
 `)
 	cfg, missing, err := parseConfig(yamlData)
 	if err != nil {
@@ -68,6 +77,34 @@ jira:
 	}
 	if cfg.LLM.Model != "env-model" {
 		t.Errorf("LLM.Model = %q, want env-model", cfg.LLM.Model)
+	}
+	if cfg.StateFile != "/data/env-state.json" {
+		t.Errorf("StateFile = %q, want /data/env-state.json", cfg.StateFile)
+	}
+	if !cfg.Jira.MapPriority {
+		t.Errorf("Jira.MapPriority = false, want true")
+	}
+}
+
+func TestParseConfigStateFileDisabled(t *testing.T) {
+	for _, v := range []string{"off", "OFF", "none", "-"} {
+		t.Setenv("STATE_FILE", v)
+		cfg, _, err := parseConfig([]byte(`
+telegram:
+  token: "tg-tok"
+llm:
+  api_key: "llm-key"
+jira:
+  base_url: "https://jira.example.com"
+  access_token: "pat"
+  project_key: "PROJ"
+`))
+		if err != nil {
+			t.Fatalf("parseConfig(%q) error: %v", v, err)
+		}
+		if cfg.StateFile != "" {
+			t.Errorf("StateFile for %q = %q, want empty string", v, cfg.StateFile)
+		}
 	}
 }
 
