@@ -33,6 +33,11 @@ type PendingTask struct {
 	JiraKey     string
 }
 
+const (
+	taskRetention   = 24 * time.Hour
+	maxPendingTasks = 1000
+)
+
 // taskStore holds the tasks awaiting a button press, keyed by id.
 type taskStore struct {
 	mu      sync.Mutex
@@ -44,10 +49,43 @@ func newTaskStore() *taskStore {
 	return &taskStore{nextID: 1, pending: map[int64]*PendingTask{}}
 }
 
+// pruneLocked removes handled tasks past taskRetention, and if the store
+// still exceeds maxPendingTasks, drops the oldest IDs first.
+func (s *taskStore) pruneLocked(now time.Time) {
+	for id, t := range s.pending {
+		if t.Status != "pending" && now.Sub(t.CreatedAt) >= taskRetention {
+			delete(s.pending, id)
+		}
+	}
+	if len(s.pending) <= maxPendingTasks {
+		return
+	}
+	// Evict oldest handled tasks first, then oldest pending tasks by ID.
+	for _, onlyHandled := range []bool{true, false} {
+		for len(s.pending) > maxPendingTasks {
+			oldestID := int64(0)
+			for id, t := range s.pending {
+				if onlyHandled && t.Status == "pending" {
+					continue
+				}
+				if oldestID == 0 || id < oldestID {
+					oldestID = id
+				}
+			}
+			if oldestID == 0 {
+				break
+			}
+			delete(s.pending, oldestID)
+		}
+	}
+}
+
 // NewTask stores a detected task and returns it with its ID assigned.
 func (s *taskStore) NewTask(chatID int64, chatTitle string, task classifier.Task, sources []SourceMsg) *PendingTask {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := time.Now().UTC()
+	s.pruneLocked(now)
 	t := &PendingTask{
 		ID:          s.nextID,
 		ChatID:      chatID,
@@ -58,12 +96,13 @@ func (s *taskStore) NewTask(chatID int64, chatTitle string, task classifier.Task
 		Kind:        task.Kind,
 		Confidence:  task.Confidence,
 		Sources:     sources,
-		CreatedAt:   time.Now().UTC(),
+		CreatedAt:   now,
 		Status:      "pending",
 	}
 	s.pending[t.ID] = t
 	s.nextID++
-	return t
+	cp := *t
+	return &cp
 }
 
 // NewManualTask stores a user-authored (review flow) task and returns it
@@ -72,6 +111,8 @@ func (s *taskStore) NewTask(chatID int64, chatTitle string, task classifier.Task
 func (s *taskStore) NewManualTask(chatID int64, chatTitle, title, description, assignee, priority, author, taskText, photoFileID string) *PendingTask {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := time.Now().UTC()
+	s.pruneLocked(now)
 	t := &PendingTask{
 		ID:          s.nextID,
 		ChatID:      chatID,
@@ -84,12 +125,13 @@ func (s *taskStore) NewManualTask(chatID int64, chatTitle, title, description, a
 		Confidence:  1.0,
 		PhotoFileID: photoFileID,
 		Sources:     []SourceMsg{{Author: author, Text: taskText}},
-		CreatedAt:   time.Now().UTC(),
+		CreatedAt:   now,
 		Status:      "pending",
 	}
 	s.pending[t.ID] = t
 	s.nextID++
-	return t
+	cp := *t
+	return &cp
 }
 
 // Get returns a copy of a pending task, or nil if the id is unknown.

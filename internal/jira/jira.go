@@ -24,8 +24,9 @@ type Jira struct {
 	client *http.Client
 	cfg    configs.Config
 
-	mu         sync.Mutex
-	issueTypes map[string]string // lowercase name -> real name, for the project
+	mu          sync.Mutex
+	issueTypes  map[string]string // lowercase name -> real name, for the project
+	subtaskType string            // project's subtask issue type name, if discovered
 }
 
 func NewJira(cfg configs.Config) *Jira {
@@ -41,25 +42,40 @@ var kindToType = map[string][]string{
 	"task":    {"Task", "To Do"},
 }
 
-// fallbackType is used when no preference matches (or on lookup failure):
-// the project's first available type.
-func (j *Jira) fallbackType() string { return "Task" }
+// fallbackType is used when no preference matches (or on lookup failure).
+func (j *Jira) fallbackType() string {
+	return format.OrDefault(j.cfg.Jira.IssueType, "Task")
+}
 
 // issueTypeFor picks the issue type for a detected task: the first of the
 // kind's preferred names that exists in the project, else the fallback.
+// For generic "task" items, configured jira.issue_type takes precedence.
 // The project's type list is fetched once and cached.
 func (j *Jira) issueTypeFor(kind string) string {
-	available, err := j.projectIssueTypes()
+	available, _, err := j.projectIssueTypes()
 	if err != nil {
 		log.Printf("jira issue types unavailable, falling back to %q: %v", j.fallbackType(), err)
 		return j.fallbackType()
+	}
+	if kind == "" || kind == "task" {
+		if want := strings.TrimSpace(j.cfg.Jira.IssueType); want != "" {
+			if real, ok := available[strings.ToLower(want)]; ok {
+				return real
+			}
+		}
 	}
 	for _, want := range kindToType[kind] {
 		if real, ok := available[strings.ToLower(want)]; ok {
 			return real
 		}
 	}
-	// No preference matched — take the project's first type alphabetically.
+	// No preference matched — take the project's configured fallback if valid,
+	// else the first type alphabetically.
+	if want := strings.TrimSpace(j.cfg.Jira.IssueType); want != "" {
+		if real, ok := available[strings.ToLower(want)]; ok {
+			return real
+		}
+	}
 	names := make([]string, 0, len(available))
 	for _, real := range available {
 		names = append(names, real)
@@ -71,36 +87,61 @@ func (j *Jira) issueTypeFor(kind string) string {
 	return j.fallbackType()
 }
 
+// subtaskIssueType resolves the project's sub-task issue type name, falling
+// back to "Sub-task" when createmeta is unavailable or doesn't expose one.
+func (j *Jira) subtaskIssueType() string {
+	available, sub, err := j.projectIssueTypes()
+	if err != nil {
+		return "Sub-task"
+	}
+	if sub != "" {
+		return sub
+	}
+	for _, want := range []string{"sub-task", "subtask", "sub task"} {
+		if real, ok := available[want]; ok {
+			return real
+		}
+	}
+	return "Sub-task"
+}
+
 // projectIssueTypes returns the project's creatable issue types as a
-// lowercase-name -> real-name map. Cached after the first successful fetch.
-func (j *Jira) projectIssueTypes() (map[string]string, error) {
+// lowercase-name -> real-name map and its subtask type name (if any).
+// Cached after the first successful fetch.
+func (j *Jira) projectIssueTypes() (map[string]string, string, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.issueTypes != nil {
-		return j.issueTypes, nil
+		return j.issueTypes, j.subtaskType, nil
 	}
 
-	raw, err := j.get("/rest/api/2/issue/createmeta/" + j.cfg.Jira.ProjectKey + "/issuetypes")
+	raw, err := j.get("/rest/api/2/issue/createmeta/" + url.PathEscape(j.cfg.Jira.ProjectKey) + "/issuetypes")
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var meta struct {
 		IssueTypes []struct {
-			Name string `json:"name"`
+			Name    string `json:"name"`
+			Subtask bool   `json:"subtask"`
 		} `json:"issueTypes"`
 	}
 	if err := json.Unmarshal(raw, &meta); err != nil {
-		return nil, fmt.Errorf("parse createmeta: %w", err)
+		return nil, "", fmt.Errorf("parse createmeta: %w", err)
 	}
 	types := make(map[string]string, len(meta.IssueTypes))
+	var sub string
 	for _, t := range meta.IssueTypes {
 		types[strings.ToLower(t.Name)] = t.Name
+		if t.Subtask && sub == "" {
+			sub = t.Name
+		}
 	}
 	if len(types) == 0 {
-		return nil, fmt.Errorf("project %s exposes no issue types", j.cfg.Jira.ProjectKey)
+		return nil, "", fmt.Errorf("project %s exposes no issue types", j.cfg.Jira.ProjectKey)
 	}
 	j.issueTypes = types
-	return types, nil
+	j.subtaskType = sub
+	return types, sub, nil
 }
 
 // get performs one authenticated GET and returns the raw body.
@@ -165,7 +206,7 @@ type Issue struct {
 // in the project, newest-updated first, plus the total match count for
 // paging. startAt is the zero-based offset; max the page size.
 func (j *Jira) SearchAssigneeIssues(assignee, projectKey string, startAt, max int) ([]Issue, int, error) {
-	jql := fmt.Sprintf("assignee = %q AND project = %s AND resolution = Unresolved ORDER BY updated DESC", assignee, projectKey)
+	jql := fmt.Sprintf("assignee = %q AND project = %q AND resolution = Unresolved ORDER BY updated DESC", assignee, projectKey)
 	path := "/rest/api/2/search?jql=" + url.QueryEscape(jql) +
 		fmt.Sprintf("&startAt=%d&maxResults=%d&fields=summary,status", startAt, max)
 	raw, err := j.get(path)
@@ -196,7 +237,7 @@ func (j *Jira) SearchAssigneeIssues(assignee, projectKey string, startAt, max in
 
 // Issue fetches one issue's summary and status for the detail card.
 func (j *Jira) Issue(key string) (Issue, error) {
-	raw, err := j.get("/rest/api/2/issue/" + key + "?fields=summary,status")
+	raw, err := j.get("/rest/api/2/issue/" + url.PathEscape(key) + "?fields=summary,status")
 	if err != nil {
 		return Issue{}, err
 	}
@@ -217,13 +258,13 @@ func (j *Jira) Issue(key string) (Issue, error) {
 
 // BrowseURL returns the web URL for an issue key.
 func (j *Jira) BrowseURL(key string) string {
-	return j.cfg.Jira.BaseURL + "/browse/" + key
+	return j.cfg.Jira.BaseURL + "/browse/" + url.PathEscape(key)
 }
 
 // Transitions lists the workflow transitions currently available on an
 // issue (depends on its present status).
 func (j *Jira) Transitions(issueKey string) ([]Transition, error) {
-	raw, err := j.get("/rest/api/2/issue/" + issueKey + "/transitions")
+	raw, err := j.get("/rest/api/2/issue/" + url.PathEscape(issueKey) + "/transitions")
 	if err != nil {
 		return nil, err
 	}
@@ -244,7 +285,7 @@ func (j *Jira) TransitionIssue(issueKey, transitionID string) error {
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequest("POST", j.cfg.Jira.BaseURL+"/rest/api/2/issue/"+issueKey+"/transitions", bytes.NewReader(body))
+	req, err := http.NewRequest("POST", j.cfg.Jira.BaseURL+"/rest/api/2/issue/"+url.PathEscape(issueKey)+"/transitions", bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -267,7 +308,7 @@ func (j *Jira) TransitionIssue(issueKey, transitionID string) error {
 
 // IssueStatus returns the issue's current status name (e.g. "In Progress").
 func (j *Jira) IssueStatus(issueKey string) (string, error) {
-	raw, err := j.get("/rest/api/2/issue/" + issueKey + "?fields=status")
+	raw, err := j.get("/rest/api/2/issue/" + url.PathEscape(issueKey) + "?fields=status")
 	if err != nil {
 		return "", err
 	}
@@ -324,7 +365,7 @@ func (j *Jira) CreateIssue(summary, description, kind, assignee string) (key, ur
 func (j *Jira) CreateSubtask(parentKey, summary, description string) (key, url string, err error) {
 	fields := map[string]any{
 		"project":   map[string]string{"key": j.cfg.Jira.ProjectKey},
-		"issuetype": map[string]string{"name": "Sub-task"},
+		"issuetype": map[string]string{"name": j.subtaskIssueType()},
 		"parent":    map[string]string{"key": parentKey},
 		"summary":   summary,
 	}
@@ -340,7 +381,7 @@ func (j *Jira) AddComment(issueKey, body string) error {
 	if err != nil {
 		return err
 	}
-	_, err = j.post("/rest/api/2/issue/"+issueKey+"/comment", bodyJSON)
+	_, err = j.post("/rest/api/2/issue/"+url.PathEscape(issueKey)+"/comment", bodyJSON)
 	return err
 }
 
@@ -364,7 +405,7 @@ func (j *Jira) AttachFile(issueKey, filename string, content []byte) error {
 	}
 
 	req, err := http.NewRequest("POST",
-		j.cfg.Jira.BaseURL+"/rest/api/2/issue/"+issueKey+"/attachments", &buf)
+		j.cfg.Jira.BaseURL+"/rest/api/2/issue/"+url.PathEscape(issueKey)+"/attachments", &buf)
 	if err != nil {
 		return err
 	}

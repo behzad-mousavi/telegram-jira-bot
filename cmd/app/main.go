@@ -19,7 +19,7 @@ import (
 
 func main() {
 	log.SetFlags(log.LstdFlags)
-	configs.Init(envOrDefault("CONFIG_PATH", "/app/config"))
+	configs.Init(envOrDefault("CONFIG_PATH", "./cmd/config"))
 
 	cfg := configs.AppConf()
 	tg := telegram.New(cfg.Telegram.Token, cfg.Telegram.Proxy)
@@ -31,17 +31,6 @@ func main() {
 	if last, err := tg.LatestUpdateID(); err == nil && last > 0 {
 		skipAfter.Store(last + 1)
 	}
-
-	// Flusher goroutine: once a second, classify every chat that went quiet.
-	go func() {
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-		for range ticker.C {
-			for _, chatID := range bot.DueChats() {
-				bot.FlushChat(chatID)
-			}
-		}
-	}()
 
 	log.Printf("starting (chats=%s, project=%s, model=%s, proxy=%s)",
 		chatIDsLabel(configs.AllowedChats()), cfg.Jira.ProjectKey, cfg.LLM.Model,

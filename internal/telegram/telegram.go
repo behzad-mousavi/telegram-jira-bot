@@ -11,6 +11,8 @@ import (
 	"sort"
 	"time"
 	"unicode/utf16"
+
+	"github.com/behzad-mousavi/telegram-jira-bot/internal/format"
 )
 
 // Telegram is a deliberately thin Bot API client: long-poll getUpdates plus
@@ -93,9 +95,10 @@ type ForceReply struct {
 }
 
 type Telegram struct {
-	token string
-	api   *http.Client // regular calls
-	poll  *http.Client // long polling (needs a longer timeout)
+	token   string
+	baseURL string
+	api     *http.Client // regular calls
+	poll    *http.Client // long polling (needs a longer timeout)
 }
 
 // NewTelegram builds a client. proxy ("" = direct) applies to Telegram
@@ -110,9 +113,20 @@ func New(token, proxy string) *Telegram {
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}
 	return &Telegram{
-		token: token,
-		api:   &http.Client{Timeout: 15 * time.Second, Transport: transport},
-		poll:  &http.Client{Timeout: 70 * time.Second, Transport: transport},
+		token:   token,
+		baseURL: "https://api.telegram.org",
+		api:     &http.Client{Timeout: 15 * time.Second, Transport: transport},
+		poll:    &http.Client{Timeout: 70 * time.Second, Transport: transport},
+	}
+}
+
+// NewWithBaseURL constructs a client targeting a custom Bot API base URL (for tests).
+func NewWithBaseURL(token, baseURL string) *Telegram {
+	return &Telegram{
+		token:   token,
+		baseURL: baseURL,
+		api:     &http.Client{Timeout: 15 * time.Second},
+		poll:    &http.Client{Timeout: 70 * time.Second},
 	}
 }
 
@@ -122,7 +136,11 @@ func (t *Telegram) call(client *http.Client, method string, payload any) (json.R
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequest("POST", "https://api.telegram.org/bot"+t.token+"/"+method, bytes.NewReader(body))
+	base := t.baseURL
+	if base == "" {
+		base = "https://api.telegram.org"
+	}
+	req, err := http.NewRequest("POST", base+"/bot"+t.token+"/"+method, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -179,10 +197,12 @@ func (t *Telegram) SetCommands(commands map[string]string) error {
 	return err
 }
 
-// EntityText extracts the slice of text an entity covers, converting the
-// entity's UTF-16 offsets to byte offsets for Go string slicing.
-func EntityText(text string, e Entity) string {
-	start, end := 0, len(text)
+// EntitySpan converts an entity's UTF-16 offset and length into UTF-8 byte
+// indices [start, end) into text. Returns ok=false if the span is invalid.
+func EntitySpan(text string, e Entity) (start, end int, ok bool) {
+	if e.Offset < 0 || e.Length <= 0 {
+		return 0, 0, false
+	}
 	seen := 0 // UTF-16 code units consumed so far
 	foundStart := false
 	for i, r := range text {
@@ -191,15 +211,24 @@ func EntityText(text string, e Entity) string {
 			foundStart = true
 		}
 		if foundStart && seen == e.Offset+e.Length {
-			end = i
-			return text[start:end]
+			return start, i, true
 		}
 		seen += utf16.RuneLen(r) // returns 2 for astral runes, 1 otherwise
 	}
 	if !foundStart {
-		return "" // offset beyond text — malformed entity
+		return 0, 0, false // offset beyond text — malformed entity
 	}
-	return text[start:] // entity runs to the end of the text
+	return start, len(text), true // entity runs to the end of the text
+}
+
+// EntityText extracts the slice of text an entity covers, converting the
+// entity's UTF-16 offsets to byte offsets for Go string slicing.
+func EntityText(text string, e Entity) string {
+	start, end, ok := EntitySpan(text, e)
+	if !ok {
+		return ""
+	}
+	return text[start:end]
 }
 
 // PollUpdates long-polls for updates after the given offset
@@ -289,11 +318,11 @@ func (t *Telegram) EditMessageText(chatID, messageID int64, text string, kb *Inl
 }
 
 // AnswerCallback stops the button's loading spinner. showAlert pops up a
-// dialog instead of a small toast.
+// dialog instead of a small toast. Telegram caps text at 200 characters.
 func (t *Telegram) AnswerCallback(callbackID, text string, showAlert bool) error {
 	payload := map[string]any{"callback_query_id": callbackID}
 	if text != "" {
-		payload["text"] = text
+		payload["text"] = format.TruncRunes(text, 199)
 		payload["show_alert"] = showAlert
 	}
 	_, err := t.call(t.api, "answerCallbackQuery", payload)
@@ -317,7 +346,11 @@ func (t *Telegram) DownloadFile(fileID string) ([]byte, error) {
 	if meta.FilePath == "" {
 		return nil, fmt.Errorf("telegram getFile: no file_path for %s", fileID)
 	}
-	resp, err := t.api.Get("https://api.telegram.org/file/bot" + t.token + "/" + meta.FilePath)
+	base := t.baseURL
+	if base == "" {
+		base = "https://api.telegram.org"
+	}
+	resp, err := t.api.Get(base + "/file/bot" + t.token + "/" + meta.FilePath)
 	if err != nil {
 		return nil, err
 	}

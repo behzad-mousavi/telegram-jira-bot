@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"html"
 	"log"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -25,10 +26,6 @@ type Bot struct {
 	cfg       configs.Config
 	username  string // our @username without the '@' ("" if the bot has none)
 	botUserID int64
-	// started tracks who already saw the one-time /start welcome. In-memory
-	// (like everything else); a restart re-shows it. Only the poll goroutine
-	// touches it — no lock needed.
-	started map[int64]bool
 }
 
 // NewBot assembles the handler layer. It also asks Telegram who we are —
@@ -54,27 +51,22 @@ func NewBot(tg *telegram.Telegram, clf *classifier.Classifier, j *jira.Jira, cfg
 		tasks:     newTaskStore(),
 		cs:        newChatState(),
 		convs:     newConversationStore(),
-		started:   map[int64]bool{},
 		cfg:       cfg,
 		username:  strings.TrimPrefix(me.UserName, "@"),
 		botUserID: me.ID,
 	}
 }
 
-// HandleMessage filters one incoming update and buffers it for classification.
+// HandleMessage filters one incoming update and dispatches commands, mentions,
+// or active wizard/prompt inputs.
 func (b *Bot) HandleMessage(msg *telegram.Message) {
 	if isCommand(msg.Text, "/ping") {
 		_ = b.tg.SendMessage(msg.Chat.ID, msg.ThreadID, "pong", nil)
 		return
 	}
-	// /start is shown once per user: the welcome with their numeric id —
-	// needed for the roster's telegram_id field. Repeat presses do nothing
-	// (the bot menu is the entry point afterwards).
+	// /start replies with the user's numeric Telegram ID (needed for the
+	// roster's telegram_id field) and the private-inbox entry keyboard.
 	if isCommand(msg.Text, "/start") && msg.Chat.Type == "private" && msg.From != nil {
-		if b.started[msg.From.ID] {
-			return
-		}
-		b.started[msg.From.ID] = true
 		_ = b.tg.SendMessage(msg.Chat.ID, 0, fmt.Sprintf(
 			"Hi! This bot can send you tasks.\n\nYour Telegram ID: <code>%d</code>\n"+
 				"Send it to an admin so it can be added to the config.", msg.From.ID), startKeyboard())
@@ -95,12 +87,12 @@ func (b *Bot) HandleMessage(msg *telegram.Message) {
 			b.beginPrivateTask(msg.Chat.ID, msg.From.ID)
 			return
 		}
-		if b.handlePromptInput(msg.From.ID, msg.Text) {
+		if b.handlePromptInput(msg.From.ID, msg) {
 			return
 		}
 		// A task review running in this private chat consumes its user's
 		// messages too (task text, title/description edits, /cancel).
-		if b.handleWizardInput(msg.Chat.ID, msg.From.ID, msg.Text) {
+		if b.handleWizardInput(msg.Chat.ID, msg.From.ID, msg) {
 			return
 		}
 		return // private chats have no other purpose yet
@@ -113,7 +105,7 @@ func (b *Bot) HandleMessage(msg *telegram.Message) {
 	}
 	// A running wizard gets first refusal on its user's messages (including
 	// /cancel, so this sits before the command filter below).
-	if msg.From != nil && b.handleWizardInput(msg.Chat.ID, msg.From.ID, msg.Text) {
+	if msg.From != nil && b.handleWizardInput(msg.Chat.ID, msg.From.ID, msg) {
 		return
 	}
 	if strings.HasPrefix(msg.Text, "/") {
@@ -203,26 +195,38 @@ func (b *Bot) mentionWithText(msg *telegram.Message) (string, bool) {
 	if len(entities) == 0 {
 		return "", false
 	}
-	var rest string
-	found := false
+	type span struct{ start, end int }
+	var spans []span
 	for _, e := range entities {
-		ours := (e.Type == "mention" && b.username != "" && telegram.EntityText(text, e) == "@"+b.username) ||
-			(e.Type == "text_mention" && e.User != nil && e.User.ID == b.botUserID)
-		if !ours {
+		start, end, ok := telegram.EntitySpan(text, e)
+		if !ok {
 			continue
 		}
-		found = true
-		ent := telegram.EntityText(text, e)
-		start := strings.Index(text, ent)
-		if start < 0 {
-			continue // malformed entity — skip rather than mangle the text
+		ours := (e.Type == "mention" && b.username != "" && strings.EqualFold(text[start:end], "@"+b.username)) ||
+			(e.Type == "text_mention" && e.User != nil && e.User.ID == b.botUserID)
+		if ours {
+			spans = append(spans, span{start, end})
 		}
-		rest += text[:start] + " " + text[start+len(ent):]
 	}
-	if !found {
+	if len(spans) == 0 {
 		return "", false
 	}
-	rest = strings.Join(strings.Fields(rest), " ") // collapse gaps the cuts left
+	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
+	var out strings.Builder
+	pos := 0
+	for _, sp := range spans {
+		if sp.start > pos {
+			out.WriteString(text[pos:sp.start])
+			out.WriteByte(' ')
+		}
+		if sp.end > pos {
+			pos = sp.end
+		}
+	}
+	if pos < len(text) {
+		out.WriteString(text[pos:])
+	}
+	rest := strings.Join(strings.Fields(out.String()), " ") // collapse gaps the cuts left
 	if rest == "" {
 		return "", false // bare mention — menu's job
 	}
@@ -234,20 +238,21 @@ func (b *Bot) mentionWithText(msg *telegram.Message) (string, bool) {
 // either @username or a text_mention of our user id. Mid-sentence mentions
 // deliberately do not trigger the menu — those are just conversation.
 func (b *Bot) mentioned(msg *telegram.Message) bool {
-	if b.username == "" {
-		return false
-	}
 	text, entities := textAndEntities(msg)
 	if len(entities) == 0 {
 		return false
 	}
 	trimmed := strings.TrimSpace(text)
 	for _, e := range entities {
-		if e.Type == "mention" && telegram.EntityText(text, e) == "@"+b.username {
-			return strings.TrimSpace(telegram.EntityText(text, e)) == trimmed
+		ent := telegram.EntityText(text, e)
+		if ent == "" {
+			continue
+		}
+		if e.Type == "mention" && b.username != "" && strings.EqualFold(ent, "@"+b.username) {
+			return strings.TrimSpace(ent) == trimmed
 		}
 		if e.Type == "text_mention" && e.User != nil && e.User.ID == b.botUserID {
-			return strings.TrimSpace(telegram.EntityText(text, e)) == trimmed
+			return strings.TrimSpace(ent) == trimmed
 		}
 	}
 	return false
@@ -433,8 +438,13 @@ func (b *Bot) sendMyTasks(userID int64, page int, chatID, msgID int64) {
 		return
 	}
 	if total == 0 {
-		_ = b.tg.SendMessage(chatIDOf(chatID, userID), 0, "🎉 You have no open tasks.",
-			&telegram.InlineKeyboard{InlineKeyboard: [][]telegram.InlineButton{newTaskButton()}})
+		text := "🎉 You have no open tasks."
+		kb := &telegram.InlineKeyboard{InlineKeyboard: [][]telegram.InlineButton{newTaskButton()}}
+		if msgID != 0 {
+			_ = b.tg.EditMessageText(chatID, msgID, text, kb)
+		} else {
+			_ = b.tg.SendMessage(userID, 0, text, kb)
+		}
 		return
 	}
 	text := myTasksText(issues, page, total, b.jira.BrowseURL)
@@ -500,6 +510,10 @@ func (b *Bot) sendStatusView(userID int64, key string, chatID, msgID int64) {
 // handleMyTasksCallback routes the private task list: paging (mt:list) and
 // issue selection (mt:sel).
 func (b *Bot) handleMyTasksCallback(q *telegram.CallbackQuery) {
+	if b.assigneeByTelegramID(q.From.ID) == nil {
+		_ = b.tg.AnswerCallback(q.ID, notRegisteredMsg, true)
+		return
+	}
 	var chatID, msgID int64
 	if q.Message != nil {
 		chatID = q.Message.Chat.ID
@@ -562,6 +576,10 @@ func chatIDOf(chatID, userID int64) int64 {
 // The card carries only the issue key and transition id, so it keeps
 // working across bot restarts.
 func (b *Bot) handleStatusCallback(q *telegram.CallbackQuery) {
+	if b.assigneeByTelegramID(q.From.ID) == nil {
+		_ = b.tg.AnswerCallback(q.ID, notRegisteredMsg, true)
+		return
+	}
 	_, rest, ok := strings.Cut(q.Data, "st:")
 	if !ok {
 		_ = b.tg.AnswerCallback(q.ID, "", false)

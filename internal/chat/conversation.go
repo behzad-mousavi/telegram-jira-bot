@@ -52,19 +52,29 @@ func isCommand(text, cmd string) bool {
 // convKey identifies one review: a user can run one per chat.
 type convKey struct{ chatID, userID int64 }
 
-// wizardStep is what the flow is waiting for. Button-driven transitions
-// don't need a step of their own — only text-waiting states do.
+// wizardStep is what the flow is waiting for. Both button-driven and
+// text-driven transitions have explicit states so double-taps and stale
+// keyboards are rejected cleanly and idle wizards never swallow chat.
 type wizardStep int
 
 const (
-	stepIdle         wizardStep = iota // waiting on a button press
-	stepAwaitText                      // menu path: waiting for the task text
-	stepTitleEdit                      // waiting for a typed title replacement
-	stepDescEdit                       // waiting for a typed description replacement
-	stepSubtaskTitle                   // private inbox: waiting for a sub-task title
-	stepSubtaskDesc                    // private inbox: waiting for a sub-task description
-	stepCommentBody                    // private inbox: waiting for a comment body
+	stepAwaitText      wizardStep = iota // menu/newtask path: waiting for the task text
+	stepAskCreate                        // waiting on wiz:yes / wiz:no
+	stepTitleConfirm                     // waiting on wiz:tok / wiz:tedit
+	stepTitleEdit                        // waiting for a typed title replacement
+	stepDescConfirm                      // waiting on wiz:dok / wiz:dedit
+	stepDescEdit                         // waiting for a typed description replacement
+	stepAssignee                         // waiting on wiz:assign:*
+	stepPriority                         // waiting on wiz:prio:*
+	stepSubtaskTitle                     // private inbox: waiting for a sub-task title
+	stepSubtaskDesc                      // private inbox: waiting for a sub-task description
+	stepSubtaskConfirm                   // private inbox: waiting on psub:yes / psub:no
+	stepCommentBody                      // private inbox: waiting for a comment body
 )
+
+func (s wizardStep) awaitsText() bool {
+	return s == stepAwaitText || s == stepTitleEdit || s == stepDescEdit
+}
 
 // wizard is one in-flight review. In-memory only — restarting the bot
 // drops it, by design.
@@ -88,7 +98,8 @@ type wizard struct {
 }
 
 // conversationStore holds the active reviews, guarded by a mutex like
-// chatState. Lookups treat expired reviews as absent (lazy expiry).
+// chatState. Lookups treat expired reviews as absent (lazy expiry) and
+// return copies so callers never mutate map entries outside the lock.
 type conversationStore struct {
 	mu     sync.Mutex
 	active map[convKey]*wizard
@@ -106,7 +117,13 @@ func newConversationStore() *conversationStore {
 func (c *conversationStore) start(k convKey, chatTitle, author string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if w := c.active[k]; w != nil && time.Since(w.updated) < wizardExpiry {
+	now := time.Now()
+	for key, existing := range c.active {
+		if now.Sub(existing.updated) >= wizardExpiry {
+			delete(c.active, key)
+		}
+	}
+	if w := c.active[k]; w != nil {
 		return false
 	}
 	c.active[k] = &wizard{
@@ -115,7 +132,7 @@ func (c *conversationStore) start(k convKey, chatTitle, author string) bool {
 		chatTitle: chatTitle,
 		author:    author,
 		step:      stepAwaitText,
-		updated:   time.Now(),
+		updated:   now,
 	}
 	return true
 }
@@ -138,8 +155,8 @@ func (b *Bot) sendToChecked(w *wizard, text string, kb *telegram.InlineKeyboard)
 	return b.tg.SendMessage(w.chatID, w.threadID, text, kb)
 }
 
-// get returns the live review for the key, or nil when none is running or
-// it has expired (expired entries are dropped here — lazy cleanup).
+// get returns a copy of the live review for the key, or nil when none is
+// running or it has expired (expired entries are dropped here — lazy cleanup).
 func (c *conversationStore) get(k convKey) *wizard {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -151,14 +168,21 @@ func (c *conversationStore) get(k convKey) *wizard {
 		delete(c.active, k)
 		return nil
 	}
-	return w
+	cp := *w
+	return &cp
 }
 
-// save records a state transition.
+// save persists a modified wizard copy back into the store.
 func (c *conversationStore) save(w *wizard) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	w.updated = time.Now()
+	k := convKey{w.chatID, w.userID}
+	if _, ok := c.active[k]; !ok {
+		return
+	}
+	cp := *w
+	cp.updated = time.Now()
+	c.active[k] = &cp
 }
 
 // remove drops a finished or cancelled review.
@@ -191,7 +215,8 @@ func (b *Bot) startReview(chatID, threadID, userID int64, chatTitle, author, tas
 	w.taskText = taskText
 	w.srcMsgID = srcMsgID
 	w.photoFileID = photoFileID
-	w.step = stepIdle
+	w.step = stepAskCreate
+	b.convs.save(w)
 	rec, err := b.clf.ExtractTask(taskText)
 	if err != nil {
 		log.Printf("extract task for chat %d failed, continuing without recommendation: %v", chatID, err)
@@ -290,24 +315,28 @@ func (b *Bot) beginPrivateTask(chatID, userID int64) {
 }
 
 // isPrivateStep reports whether the wizard step belongs to the private
-// inbox prompts (sub-task title/description, comment body).
+// inbox prompts (sub-task title/description/confirm, comment body).
 func isPrivateStep(s wizardStep) bool {
-	return s == stepSubtaskTitle || s == stepSubtaskDesc || s == stepCommentBody
+	return s == stepSubtaskTitle || s == stepSubtaskDesc || s == stepSubtaskConfirm || s == stepCommentBody
 }
 
 // handlePromptInput offers one private message to a live sub-task or
 // comment prompt. It reports whether the prompt consumed the message. On
 // a Jira failure the prompt stays alive so the user can retry.
-func (b *Bot) handlePromptInput(userID int64, text string) bool {
+func (b *Bot) handlePromptInput(userID int64, msg *telegram.Message) bool {
 	k := convKey{userID, userID}
 	w := b.convs.get(k)
 	if w == nil || !isPrivateStep(w.step) {
 		return false
 	}
+	text, _ := textAndEntities(msg)
 	if isCommand(text, "/cancel") {
 		b.convs.remove(k)
 		_ = b.tg.SendMessage(userID, 0, cancelledMsg, nil)
 		return true
+	}
+	if w.step == stepSubtaskConfirm {
+		return false
 	}
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -332,7 +361,7 @@ func (b *Bot) handlePromptInput(userID int64, text string) bool {
 		// Same confirm-before-create pattern as task creation: the draft
 		// lives in the wizard and the buttons decide its fate.
 		w.subtaskDesc = text
-		w.step = stepIdle // waiting on the confirm buttons now
+		w.step = stepSubtaskConfirm // waiting on the confirm buttons now
 		b.convs.save(w)
 		_ = b.tg.SendMessage(userID, 0,
 			"Create this sub-task? (on <b>"+htmlEscape(w.subtaskParent)+"</b>)\n\n"+
@@ -359,7 +388,7 @@ func commentBody(entry *configs.Assignee, userID int64, text string) string {
 func (b *Bot) handleSubtaskConfirmCallback(q *telegram.CallbackQuery) {
 	k := convKey{q.From.ID, q.From.ID}
 	w := b.convs.get(k)
-	if w == nil || w.subtaskParent == "" || w.step != stepIdle {
+	if w == nil || w.subtaskParent == "" || w.step != stepSubtaskConfirm {
 		_ = b.tg.AnswerCallback(q.ID, expiredMsg, false)
 		return
 	}
@@ -392,17 +421,21 @@ func (b *Bot) handleSubtaskConfirmCallback(q *telegram.CallbackQuery) {
 
 // handleWizardInput offers one message to the running review for that
 // (chat, user). It reports whether the review consumed the message.
-func (b *Bot) handleWizardInput(chatID, userID int64, text string) bool {
+func (b *Bot) handleWizardInput(chatID, userID int64, msg *telegram.Message) bool {
 	k := convKey{chatID, userID}
 	w := b.convs.get(k)
 	if w == nil {
 		return false
 	}
+	text, _ := textAndEntities(msg)
 	if isCommand(text, "/cancel") {
-		threadID := w.threadID // capture before remove drops nothing — w stays valid
+		threadID := w.threadID
 		b.convs.remove(k)
 		_ = b.tg.SendMessage(chatID, threadID, cancelledMsg, nil)
 		return true
+	}
+	if !w.step.awaitsText() {
+		return false
 	}
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -411,16 +444,18 @@ func (b *Bot) handleWizardInput(chatID, userID int64, text string) bool {
 
 	switch w.step {
 	case stepAwaitText:
+		photo := w.photoFileID
+		if p := largestPhotoID(msg); p != "" {
+			photo = p
+		}
 		b.convs.remove(k) // startReview re-registers below
-		b.startReview(chatID, w.threadID, userID, w.chatTitle, w.author, text, 0, w.photoFileID)
+		b.startReview(chatID, w.threadID, userID, w.chatTitle, w.author, text, 0, photo)
 	case stepTitleEdit:
 		w.title = text
-		w.step = stepIdle
-		b.convs.save(w)
 		b.sendDescStep(w)
 	case stepDescEdit:
 		w.desc = text
-		w.step = stepIdle
+		w.step = stepAssignee
 		b.convs.save(w)
 		b.sendTo(w, assigneeMsg, assigneeKeyboard(b.roster()))
 	}
@@ -437,6 +472,8 @@ func (b *Bot) sendTitleStep(w *wizard) {
 			telegram.ForceReply{ForceReply: true, InputFieldPlaceholder: "Task title"})
 		return
 	}
+	w.step = stepTitleConfirm
+	b.convs.save(w)
 	b.sendTo(w, titleRecMsg+"\n<b>"+htmlEscape(w.title)+"</b>", confirmEditKeyboard("t"))
 }
 
@@ -449,6 +486,8 @@ func (b *Bot) sendDescStep(w *wizard) {
 			telegram.ForceReply{ForceReply: true, InputFieldPlaceholder: "Task description"})
 		return
 	}
+	w.step = stepDescConfirm
+	b.convs.save(w)
 	b.sendTo(w, descRecMsg+"\n"+htmlEscape(w.desc), confirmEditKeyboard("d"))
 }
 
@@ -493,18 +532,34 @@ func (b *Bot) handleWizardCallback(q *telegram.CallbackQuery) bool {
 
 	switch q.Data {
 	case "wiz:yes":
+		if w.step != stepAskCreate {
+			_ = b.tg.AnswerCallback(q.ID, "Already handled.", false)
+			return true
+		}
 		_ = b.tg.AnswerCallback(q.ID, "", false)
 		retire(askCreateMsg)
 		b.sendTitleStep(w)
 	case "wiz:no":
+		if w.step != stepAskCreate {
+			_ = b.tg.AnswerCallback(q.ID, "Already handled.", false)
+			return true
+		}
 		_ = b.tg.AnswerCallback(q.ID, "", false)
 		b.convs.remove(k)
 		retire(cancelledMsg)
 	case "wiz:tok":
+		if w.step != stepTitleConfirm {
+			_ = b.tg.AnswerCallback(q.ID, "Already handled.", false)
+			return true
+		}
 		_ = b.tg.AnswerCallback(q.ID, "", false)
 		retire(titleRecMsg + "\n" + htmlEscape(w.title))
 		b.sendDescStep(w)
 	case "wiz:tedit":
+		if w.step != stepTitleConfirm {
+			_ = b.tg.AnswerCallback(q.ID, "Already handled.", false)
+			return true
+		}
 		_ = b.tg.AnswerCallback(q.ID, "", false)
 		w.step = stepTitleEdit
 		b.convs.save(w)
@@ -515,10 +570,20 @@ func (b *Bot) handleWizardCallback(q *telegram.CallbackQuery) bool {
 			titleEditMsg+"\n\n<b>"+htmlEscape(w.title)+"</b>"+cancelHint,
 			telegram.ForceReply{ForceReply: true, InputFieldPlaceholder: "New title (or edit the quoted one)"})
 	case "wiz:dok":
+		if w.step != stepDescConfirm {
+			_ = b.tg.AnswerCallback(q.ID, "Already handled.", false)
+			return true
+		}
 		_ = b.tg.AnswerCallback(q.ID, "", false)
+		w.step = stepAssignee
+		b.convs.save(w)
 		retire(descRecMsg + "\n" + htmlEscape(w.desc))
 		b.sendTo(w, assigneeMsg, assigneeKeyboard(b.roster()))
 	case "wiz:dedit":
+		if w.step != stepDescConfirm {
+			_ = b.tg.AnswerCallback(q.ID, "Already handled.", false)
+			return true
+		}
 		_ = b.tg.AnswerCallback(q.ID, "", false)
 		w.step = stepDescEdit
 		b.convs.save(w)
@@ -528,14 +593,19 @@ func (b *Bot) handleWizardCallback(q *telegram.CallbackQuery) bool {
 			telegram.ForceReply{ForceReply: true, InputFieldPlaceholder: "New description (or edit the quoted one)"})
 	default:
 		if rest, ok := strings.CutPrefix(q.Data, "wiz:assign:"); ok {
-			_ = b.tg.AnswerCallback(q.ID, "", false)
+			if w.step != stepAssignee {
+				_ = b.tg.AnswerCallback(q.ID, "Already handled.", false)
+				return true
+			}
 			idx, err := strconv.Atoi(rest)
 			if err != nil {
+				_ = b.tg.AnswerCallback(q.ID, "", false)
 				return true
 			}
 			if idx >= 0 {
 				roster := b.roster()
 				if idx >= len(roster) {
+					_ = b.tg.AnswerCallback(q.ID, "", false)
 					return true // stale keyboard — roster shrank mid-flow
 				}
 				entry := roster[idx]
@@ -545,17 +615,24 @@ func (b *Bot) handleWizardCallback(q *telegram.CallbackQuery) bool {
 				w.assignee = "" // unassigned
 				retire(assigneeMsg + " ➖ Unassigned")
 			}
+			_ = b.tg.AnswerCallback(q.ID, "", false)
+			w.step = stepPriority
 			b.convs.save(w)
 			b.sendTo(w, priorityMsg, priorityKeyboard())
 			return true
 		}
 		if level, ok := strings.CutPrefix(q.Data, "wiz:prio:"); ok {
-			_ = b.tg.AnswerCallback(q.ID, "", false)
+			if w.step != stepPriority {
+				_ = b.tg.AnswerCallback(q.ID, "Already handled.", false)
+				return true
+			}
 			switch level {
 			case "highest", "high", "medium", "low":
 			default:
+				_ = b.tg.AnswerCallback(q.ID, "", false)
 				return true
 			}
+			_ = b.tg.AnswerCallback(q.ID, "", false)
 			prio := strings.ToUpper(level[:1]) + level[1:]
 			retire(priorityMsg + " " + prio)
 			b.convs.remove(k) // before posting so a failure can't double-fire

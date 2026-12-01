@@ -29,55 +29,72 @@ func Init(path string) {
 	if err != nil {
 		log.Fatalf("read config %s/configs.yaml: %v", path, err)
 	}
-	if err := yaml.Unmarshal(data, &c); err != nil {
+	cfg, missing, err := parseConfig(data)
+	if err != nil {
 		log.Fatalf("parse config %s/configs.yaml: %v", path, err)
-	}
-
-	// --- env fallbacks (docker-compose may inject these) ---
-	if c.LLM.APIKey == "" {
-		c.LLM.APIKey = os.Getenv("ANTHROPIC_API_KEY")
-	}
-	if c.LLM.BaseURL == "" {
-		c.LLM.BaseURL = strings.TrimRight(os.Getenv("ANTHROPIC_BASE_URL"), "/")
-	}
-
-	// --- defaults ---
-	if c.LLM.Model == "" {
-		c.LLM.Model = envOrDefault("ANTHROPIC_MODEL", "claude-opus-4-8")
-	}
-	if c.Jira.IssueType == "" {
-		c.Jira.IssueType = "Task"
-	}
-	if c.Telegram.Debounce == 0 {
-		c.Telegram.Debounce = 15
-	}
-	if c.Telegram.MaxBatch == 0 {
-		c.Telegram.MaxBatch = 20
-	}
-	if c.Telegram.ContextMsgs == 0 {
-		c.Telegram.ContextMsgs = 10
-	}
-	// --- validation ---
-	var missing []string
-	if c.Telegram.Token == "" {
-		missing = append(missing, "telegram.token")
-	}
-	if c.LLM.APIKey == "" {
-		missing = append(missing, "llm.api_key")
-	}
-	if c.Jira.BaseURL == "" {
-		missing = append(missing, "jira.base_url")
-	}
-	if c.Jira.ProjectKey == "" {
-		missing = append(missing, "jira.project_key")
-	}
-	if c.Jira.AccessToken == "" {
-		missing = append(missing, "jira.access_token")
 	}
 	if len(missing) > 0 {
 		fmt.Fprintf(os.Stderr, "missing required configuration: %s\n", strings.Join(missing, ", "))
 		os.Exit(1)
 	}
+	c = cfg
+}
+
+func parseConfig(data []byte) (Config, []string, error) {
+	var cfg Config
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return Config{}, nil, err
+	}
+
+	// --- env fallbacks (docker-compose may inject these) ---
+	if cfg.LLM.APIKey == "" {
+		cfg.LLM.APIKey = os.Getenv("ANTHROPIC_API_KEY")
+	}
+	if cfg.LLM.BaseURL == "" {
+		cfg.LLM.BaseURL = os.Getenv("ANTHROPIC_BASE_URL")
+	}
+
+	// --- defaults ---
+	cfg.LLM.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.LLM.BaseURL), "/")
+	if cfg.LLM.BaseURL == "" {
+		cfg.LLM.BaseURL = "https://api.anthropic.com"
+	}
+	cfg.Jira.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.Jira.BaseURL), "/")
+
+	if cfg.LLM.Model == "" {
+		cfg.LLM.Model = envOrDefault("ANTHROPIC_MODEL", "claude-opus-4-8")
+	}
+	if cfg.Jira.IssueType == "" {
+		cfg.Jira.IssueType = "Task"
+	}
+	if cfg.Telegram.Debounce == 0 {
+		cfg.Telegram.Debounce = 15
+	}
+	if cfg.Telegram.MaxBatch == 0 {
+		cfg.Telegram.MaxBatch = 20
+	}
+	if cfg.Telegram.ContextMsgs == 0 {
+		cfg.Telegram.ContextMsgs = 10
+	}
+
+	// --- validation ---
+	var missing []string
+	if cfg.Telegram.Token == "" {
+		missing = append(missing, "telegram.token")
+	}
+	if cfg.LLM.APIKey == "" {
+		missing = append(missing, "llm.api_key")
+	}
+	if cfg.Jira.BaseURL == "" {
+		missing = append(missing, "jira.base_url")
+	}
+	if cfg.Jira.ProjectKey == "" {
+		missing = append(missing, "jira.project_key")
+	}
+	if cfg.Jira.AccessToken == "" {
+		missing = append(missing, "jira.access_token")
+	}
+	return cfg, missing, nil
 }
 
 // envOrDefault returns the env var when set, else the fallback.
